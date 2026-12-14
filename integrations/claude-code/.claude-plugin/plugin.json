@@ -23,6 +23,18 @@
     "persistent-memory"
   ],
   "userConfig": {
+    "cognee_base_url": {
+      "type": "string",
+      "title": "Cognee server URL",
+      "description": "Your Cognee server, such as https://cognee-api.example.com. Leave empty to use COGNEE_BASE_URL from the shell or the env file, or to run locally. A COGNEE_BASE_URL exported in the shell wins over this.",
+      "default": ""
+    },
+    "cognee_api_key": {
+      "type": "string",
+      "title": "Cognee API key",
+      "description": "The API key of that server. Kept in Claude Code's secure store. Skills run through the shell still read COGNEE_API_KEY from the env file.",
+      "sensitive": true
+    },
     "icon": {
       "type": "string",
       "title": "Cognee logo",

@@ -15,6 +15,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 - Merged upstream 1.8.16 into the fork. The older per-version fork entries
   (1.6.6-fork.1 to 1.7.4-fork.1) are in the git history.
+- New plugin options `cognee_base_url` and `cognee_api_key` (`/plugin`, Cognee
+  Memory, Configure options). Hooks read them as `COGNEE_BASE_URL` and
+  `COGNEE_API_KEY`: a shell export wins, then the option, then the env file.
+  Skill scripts run through Bash get no options and still read the env file.
 - Fork changes carried over: the plugin User-Agent (`_ua.py`, so a Cloudflare
   front door no longer 1010-blocks `Python-urllib`), distill of sessions into
   long-term memory, and the `COGNEE_AUTO_RECALL` switch for on-demand recall.
