@@ -43,6 +43,7 @@ from _plugin_common import (
     _https_context,
     _reexec_into_venv,
     apply_cognee_env,
+    auto_recall_active,
     clear_server_pidfile,
     ensure_launch_record,
     get_session_key,
@@ -65,6 +66,7 @@ from cognee_statusline_render import render_status_for_host
 from config import (
     _cloud_http_request,
     _user_id_via_api,
+    coding_memory_enabled,
     ensure_cognee_ready,
     ensure_dataset_ready_via_api,
     get_dataset,
@@ -145,7 +147,7 @@ _HOST_PYTHON_CANDIDATES = (
 # refusal reaches the user as a systemMessage (the worker that hits it runs
 # detached, with nothing it prints visible). Cleared once a venv is ready.
 _HOST_PYTHON_MARKER = _GLOBAL_STATE_DIR / "host-python-unsupported.json"
-_PINNED_COGNEE_VERSION = "1.6.5"
+_PINNED_COGNEE_VERSION = "1.6.6"
 _INSTALL_TIMEOUT_SECONDS = float(os.environ.get("COGNEE_INSTALL_TIMEOUT", "") or 600.0)
 
 # Maps a configured backend provider env var to the cognee package "extra" that
@@ -296,6 +298,29 @@ def _refuse_fallback_venv() -> None:
         hook_log("host_python_marker_write_failed", {"error": str(exc)[:200]})
 
 
+def _apply_key_limit_warning(output: dict) -> dict:
+    """Warn (systemMessage) while this machine runs on the personal key because
+    the server refused it a key of its own: the plugin's agent is full (409).
+
+    Read from a marker so a detached bootstrap's verdict reaches the user too —
+    on the next launch — and repeated every launch until a key is provisioned.
+    """
+    from _plugin_common import key_limit_message
+
+    message = key_limit_message()
+    if not message:
+        return output
+    result = dict(output or {})
+    hso = dict(result.get("hookSpecificOutput") or {})
+    hso.setdefault("hookEventName", "SessionStart")
+    existing = str(hso.get("systemMessage") or "").strip()
+    hso["systemMessage"] = f"{existing}\n\n{message}" if existing else message
+    result["hookSpecificOutput"] = hso
+    top = str(result.get("systemMessage") or "").strip()
+    result["systemMessage"] = f"{top}\n\n{message}" if top else message
+    return result
+
+
 def _apply_host_python_warning(output: dict) -> dict:
     """Append the recorded fallback refusal (if any) to the hook's systemMessage.
 
@@ -327,6 +352,18 @@ def _apply_host_python_warning(output: dict) -> dict:
     return result
 
 
+def _install_failure(via: str, exc: BaseException) -> dict:
+    """hook.log detail for a failed venv build: the exception and the tail of
+    what uv / pip said. CalledProcessError's str() is just the command and exit
+    status; the reason (no matching interpreter, disk quota, resolver error) is
+    only in stderr, and without it a failed build on a new runner image or a
+    new OS cannot be diagnosed from the log alone."""
+    stderr = getattr(exc, "stderr", "") or ""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    return {"via": via, "error": str(exc)[:300], "stderr": str(stderr).strip()[-300:]}
+
+
 def _venv_cognee_version() -> str:
     """Installed cognee version inside the plugin venv, or '' if unimportable."""
     if not _VENV_PYTHON.exists():
@@ -350,7 +387,7 @@ def _venv_cognee_version() -> str:
 
 
 # One distribution per extra whose presence in the venv proves that extra's
-# drivers are installed (verified against cognee 1.6.5's optional-dependencies:
+# drivers are installed (verified against cognee 1.6.6's optional-dependencies:
 # fastembed and codegraph are empty extras there, their packages being core).
 # Probing the venv is deliberately preferred over recording installed extras in
 # venv-ready.json: that marker is shared with plugins that don't know about
@@ -562,7 +599,7 @@ def ensure_cognee_installed(timeout: float = _INSTALL_TIMEOUT_SECONDS) -> bool:
                 )
                 installed_via_uv = True
             except Exception as exc:
-                hook_log("cognee_install_failed", {"via": "uv", "error": str(exc)[:300]})
+                hook_log("cognee_install_failed", _install_failure("uv", exc))
 
         if not installed_via_uv and not _VENV_PYTHON.exists():
             # Fallback: stdlib venv + pip, from a Python 3.10+ already on the
@@ -598,7 +635,7 @@ def ensure_cognee_installed(timeout: float = _INSTALL_TIMEOUT_SECONDS) -> bool:
                     timeout=timeout,
                 )
             except Exception as exc:
-                hook_log("cognee_install_failed", {"via": "venv_pip", "error": str(exc)[:300]})
+                hook_log("cognee_install_failed", _install_failure("venv_pip", exc))
 
         version = _venv_cognee_version()
         if not version:
@@ -815,7 +852,12 @@ def _ensure_local_server_running(
             pump.stdin.close()  # the server holds the write end now
         # Presence evidence for future boot points: covers the spawn-to-bind
         # window where neither the health probe nor the TCP listener sees it.
-        write_server_pidfile(port, server_proc.pid, version=_PINNED_COGNEE_VERSION)
+        write_server_pidfile(
+            port,
+            server_proc.pid,
+            version=_PINNED_COGNEE_VERSION,
+            coding_memory=server_env.get("DISTILLATION_MODE", "").strip().lower() == "coding",
+        )
 
         health_deadline = time.monotonic() + health_timeout
         while time.monotonic() < health_deadline:
@@ -894,6 +936,10 @@ def _login_failure_message(status: int, body: str) -> str:
 
 
 async def _login_default_user_for_owner_api_key(service_url: str, config: dict) -> str:
+    from _api_key_guard import is_cognee_cloud_url
+
+    if is_cognee_cloud_url(service_url):
+        raise RuntimeError("Cognee Cloud requires COGNEE_API_KEY; password login is not supported")
     base = _normalize_service_url(service_url)
     email = config.get("user_email", "")
     password = config.get("user_password", "")
@@ -1002,10 +1048,9 @@ async def _ensure_plugin_identity(service_url: str, config: dict, principal_key:
 
     ``plugin_identity`` / ``COGNEE_PLUGIN_IDENTITY`` selects the policy:
       - ``false``: principal only; a cached identity is ignored.
-      - ``true``: explicit identity. Provision (create-only — never rotating a
-        key another machine may hold) when none is cached. Anything that
-        prevents that — a server without the create-only contract, a cached
-        key bound to another principal, a key the server rejected — is an
+      - ``true``: explicit identity. Provision when none is cached. Anything
+        that prevents that — a server that does not add keys (cognee#6113), an
+        agent at its key limit, a cached key bound to another principal — is an
         error, never a silent fall back to the owner's authority.
       - ``auto`` (default): identity in service of shared agent memory. With
         shared memory on, provision when none is cached; the caller then wires
@@ -1015,40 +1060,44 @@ async def _ensure_plugin_identity(service_url: str, config: dict, principal_key:
         foreign cached key is not used: the launch runs as the principal and
         says so in the log.
 
-    A cached key that passes its checks always wins — provisioning again would
-    rotate it out from under every other machine of this user.
+    A cached key that passes its checks always wins. A cached key the server
+    rejected (``blocked``) is replaced through the same provisioning, which
+    adds one more key and touches no other machine's.
     """
     from _plugin_common import (
         _AGENT_KEY_CACHE,
+        PLUGIN_KEY,
         _installed_plugin_version,
         _load_json_file,
         _principal_fingerprint,
+        clear_key_limit,
         load_cached_agent_key,
         load_cached_api_key,
         load_shared_memory_marker,
         plugin_identity_lock,
         plugin_identity_mode,
         provision_plugin_agent_via_http,
+        record_key_limit,
         save_cached_agent_key,
         save_cached_api_key,
         shared_memory_enabled,
     )
 
     mode = plugin_identity_mode(config)
+    # Re-decided every launch: only a 409 below writes it back.
+    clear_key_limit()
     if mode == "disabled":
         return ""
     strict = mode == "enabled"
     with plugin_identity_lock():
         key = load_cached_agent_key(service_url)
         record = _load_json_file(_AGENT_KEY_CACHE)
+        if key and record.get("blocked"):
+            # Revoked out-of-band (or pruned server-side). Never reused;
+            # provisioning below decides whether it is replaced.
+            hook_log("plugin_identity_blocked", {"reprovision": "by_server"})
+            key = ""
         if key:
-            if record.get("blocked"):
-                if strict:
-                    raise RuntimeError(
-                        "Plugin identity is disconnected; explicit reconnect is required"
-                    )
-                hook_log("plugin_identity_skipped", {"reason": "blocked"})
-                return ""
             if record.get("principal_fingerprint") != _principal_fingerprint(principal_key):
                 if strict:
                     raise RuntimeError(
@@ -1074,19 +1123,33 @@ async def _ensure_plugin_identity(service_url: str, config: dict, principal_key:
             principal_key=principal_key, service_url=service_url
         )
         if status != "provisioned":
+            if status == "limit":
+                # Surfaced to the user by SessionStart (``_apply_key_limit_warning``)
+                # and the doctor until this machine gets its own key again.
+                record_key_limit(service_url)
             if strict:
+                if status == "limit":
+                    raise RuntimeError(
+                        "Plugin identity holds the maximum number of keys; revoke an old "
+                        f"machine's key (GET/DELETE /api/v1/integrations/plugins/"
+                        f"{PLUGIN_KEY}/keys) and start a new session"
+                    )
                 raise RuntimeError(
                     f"Plugin provisioning {status}; owner fallback is disabled. "
-                    "Safe create-only SDK support is required."
+                    "A cognee server that adds plugin keys per machine is required."
                 )
-            # ``auto``: no identity on this server (no create-only contract, or
-            # an agent that already exists without a key here) — the principal
-            # sees everything anyway, so shared memory has nothing to add.
+            # ``auto``: no identity on this server (one that rotates keys, or an
+            # agent at its key limit) — the principal sees everything anyway,
+            # so shared memory has nothing to add.
             hook_log("plugin_provision_skipped", {"status": status})
             return ""
         key = str(body.get("api_key") or "").strip()
         save_cached_agent_key(
-            service_url, key, str(body.get("agent_id") or ""), principal_key=principal_key
+            service_url,
+            key,
+            str(body.get("agent_id") or ""),
+            principal_key=principal_key,
+            key_id=str(body.get("key_id") or ""),
         )
         # Keep the PRINCIPAL reachable for later control-plane work (grant
         # backfills from the idle watcher): an env-provided key only lives in
@@ -1175,25 +1238,47 @@ async def _ensure_agent_credentials_and_register(
         "dataset_id": "",
         "dataset_ids": [],
     }
-    if agent_key:
-        shared = _wire_shared_memory(service_url, config, principal_key, agent_key, session_key)
+
+    def _wire(key: str) -> tuple[str, dict]:
+        """Wire ``key``'s agent into shared memory; revert a fresh, unwired key.
+
+        Returns the key to run as ("" when reverted) and the wiring outcome.
+        """
+        wired = _wire_shared_memory(service_url, config, principal_key, key, session_key)
+        from _api_key_guard import reject_if_blocked
+
+        # Only a refused principal key ends the launch here. A refused agent key
+        # is replaced after registration, below.
+        reject_if_blocked(service_url, principal_key)
         if (
-            shared["mode"] != "shared"
+            wired["mode"] != "shared"
             and config.get("_provisioned_now")
             and plugin_identity_mode(config) != "enabled"
         ):
             hook_log(
                 "plugin_identity_reverted",
-                {"reason": shared["reason"], "detail": "shared memory unavailable"},
+                {"reason": wired["reason"], "detail": "shared memory unavailable"},
             )
-            from _plugin_common import disconnect_plugin_agent_via_http
+            from _plugin_common import (
+                _AGENT_KEY_CACHE,
+                _load_json_file,
+                revoke_minted_agent_key,
+            )
 
-            # Nobody will hold the key just minted: revoke it server-side (the
-            # agent user stays for a later, successful migration).
-            disconnect_plugin_agent_via_http(principal_key=principal_key)
+            # Nobody will hold the key just minted: revoke it — only it, by id;
+            # other machines hold keys for the same agent (the agent user stays
+            # for a later, successful migration).
+            revoke_minted_agent_key(
+                principal_key=principal_key,
+                key_id=str(_load_json_file(_AGENT_KEY_CACHE).get("key_id") or ""),
+            )
             clear_cached_agent_key()
-            agent_key = ""
             set_launch_dataset_ids(session_key, "", [])
+            return "", wired
+        return key, wired
+
+    if agent_key:
+        agent_key, shared = _wire(agent_key)
     api_key = agent_key or principal_key
 
     os.environ["COGNEE_API_KEY"] = api_key
@@ -1204,10 +1289,23 @@ async def _ensure_agent_credentials_and_register(
     # sub-user, which is exactly the user the data plane operates as.
     user_id = await _user_id_via_api(service_url, api_key)
 
-    def _register() -> tuple[bool, dict]:
+    async def _register() -> tuple[bool, dict]:
         # Registration is a lifecycle counter + connection registry under the
         # effective identity. The connection handle IS the Cognee session id.
         # Under shared memory the binding is the canonical dataset's UUID.
+        if not shared.get("dataset_id"):
+            # Without a canonical id the dataset goes by NAME, which the server
+            # resolves only among the caller's existing datasets (cognee >=
+            # 1.6.3): a name that does not exist yet is refused with 403, and on
+            # a new account that is the default dataset. Create it first, as
+            # the identity that registers. Best-effort: when it fails, the
+            # registration reports the real error.
+            try:
+                await ensure_dataset_ready_via_api(
+                    service_url, api_key, str(config.get("dataset", "") or "").strip()
+                )
+            except Exception as exc:
+                hook_log("dataset_ensure_before_register_failed", {"error": str(exc)[:200]})
         return register_agent_via_http(
             agent_session_name=agent_session_name,
             session_id=session_id,
@@ -1215,33 +1313,83 @@ async def _ensure_agent_credentials_and_register(
             dataset_ids=[shared["dataset_id"]] if shared.get("dataset_id") else None,
         )
 
-    registered, registration = _register()
-    if not registered and registration.get("auth_failed") and agent_key:
-        # The provisioned key was revoked out-of-band (dashboard disconnect or
-        # a rotation elsewhere). It is blocked so no later hook reuses it, and
-        # never re-provisioned: the create-only contract refuses an agent that
-        # already exists, and rotating would revoke another machine's key.
-        block_cached_agent_key(agent_key)
-        if plugin_identity_mode(config) == "enabled":
-            raise RuntimeError(
-                "Plugin identity rejected; automatic re-provision and owner fallback are disabled"
+    def _refused(reg: dict) -> bool:
+        # A refused key (401/403) and a refused dataset (a 403 naming it) take
+        # the same path: the principal can still create the dataset and
+        # register. ``dataset_refused`` only changes what the user is told.
+        return bool(reg.get("auth_failed") or reg.get("dataset_refused"))
+
+    registered, registration = await _register()
+    # A workspace that refuses the principal key ends the launch: there is no
+    # other credential to recover with, and none is tried. A refused agent key
+    # takes the path below: it is blocked, so nothing sends it again, and one
+    # new key is created with the principal key, which the workspace accepts.
+    from _api_key_guard import reject_if_blocked
+
+    reject_if_blocked(service_url, principal_key)
+    if not registered and _refused(registration) and agent_key:
+        # 401: the key itself is dead — revoked out-of-band (dashboard
+        # disconnect or revoke) or pruned server-side. It is blocked so no
+        # later hook reuses it, and replaced.
+        # 403: the key works but the server refused this registration (the key
+        # or the dataset); the key is kept — blocking it would make every
+        # launch mint another one.
+        key_rejected = registration.get("status_code") == 401
+        replacement = ""
+        if key_rejected:
+            # One more key for this machine revokes nothing: replace it now
+            # (once) instead of running this launch degraded. The cache is
+            # re-read under the identity lock, so a key another session of this
+            # machine already replaced is reused rather than minted again.
+            block_cached_agent_key(agent_key)
+            config.pop("_provisioned_now", None)
+            replacement = await _ensure_plugin_identity(service_url, config, principal_key)
+            if replacement:
+                replacement, shared = _wire(replacement)
+        if replacement:
+            hook_log("plugin_identity_reprovisioned", {"after": "auth_rejected"})
+            agent_key = api_key = replacement
+            os.environ["COGNEE_API_KEY"] = api_key
+            config["api_key"] = api_key
+            user_id = await _user_id_via_api(service_url, api_key)
+            registered, registration = await _register()
+            reject_if_blocked(service_url, principal_key)
+            if not registered and registration.get("status_code") == 401:
+                block_cached_agent_key(agent_key)
+        if not registered and _refused(registration):
+            if plugin_identity_mode(config) == "enabled":
+                # Raised without an HTTP status, so the status line does not
+                # report an auth failure for a refused dataset.
+                raise RuntimeError(
+                    "Plugin identity rejected and could not be replaced; owner fallback is disabled"
+                    if key_rejected
+                    else "The server refused the dataset; owner fallback is disabled"
+                    if registration.get("dataset_refused")
+                    else "Plugin identity was refused registration (403); owner fallback "
+                    "is disabled"
+                )
+            # ``auto``: this launch runs as the principal; shared memory is off
+            # until the identity is replaced (401) or the server accepts it (403).
+            hook_log(
+                "plugin_identity_rejected_fallback",
+                {
+                    "agent_key_blocked": key_rejected,
+                    "status": registration.get("status_code"),
+                },
             )
-        # ``auto``: this launch runs as the principal; shared memory is off
-        # until the identity is reconnected explicitly.
-        hook_log("plugin_identity_rejected_fallback", {"agent_key_blocked": True})
-        agent_key = ""
-        api_key = principal_key
-        shared = {
-            "mode": "separated",
-            "reason": "identity_rejected",
-            "dataset_id": "",
-            "dataset_ids": [],
-        }
-        set_launch_dataset_ids(session_key, "", [])
-        os.environ["COGNEE_API_KEY"] = api_key
-        config["api_key"] = api_key
-        user_id = await _user_id_via_api(service_url, api_key)
-        registered, registration = _register()
+            agent_key = ""
+            api_key = principal_key
+            shared = {
+                "mode": "separated",
+                "reason": "identity_rejected",
+                "dataset_id": "",
+                "dataset_ids": [],
+            }
+            set_launch_dataset_ids(session_key, "", [])
+            os.environ["COGNEE_API_KEY"] = api_key
+            config["api_key"] = api_key
+            user_id = await _user_id_via_api(service_url, api_key)
+            registered, registration = await _register()
     # Optional lifecycle routes (older / minimal servers, lifecycle_supported is
     # False): the session runs unregistered rather than failing. Anything else
     # is a real failure on a server that has the route — raise with the HTTP
@@ -1249,6 +1397,10 @@ async def _ensure_agent_credentials_and_register(
     if not registered and registration.get("lifecycle_supported") is not False:
         status = registration.get("status_code")
         message = f"Failed to register session '{session_id}' on {service_url}."
+        if registration.get("dataset_refused"):
+            # The key works; the server refused the dataset. Raised without an
+            # HTTP status so the status line does not report an auth failure.
+            raise RuntimeError(f"{message} The server refused the dataset.")
         if status:
             raise urllib.error.HTTPError(service_url, status, message, None, None)
         raise RuntimeError(message)
@@ -1559,7 +1711,7 @@ def _spawn_bootstrap(
     agent_session_name: str,
     session_key: str,
     dataset: str,
-) -> None:
+) -> bool:
     """Launch the detached server-bootstrap worker (this script, --bootstrap)."""
     bootstrap = {
         "cwd": cwd,
@@ -1591,8 +1743,10 @@ def _spawn_bootstrap(
             close_fds=True,
         )
         hook_log("bootstrap_spawned", {"session_id": session_id})
+        return True
     except Exception as exc:
         hook_log("bootstrap_spawn_failed", {"error": str(exc)[:300]})
+        return False
 
 
 def _status_from_error(message: str) -> int:
@@ -1785,6 +1939,9 @@ async def _run_heavy(
     try:
         from _code_graph import autoindex_on_session_start
 
+        if coding_memory_enabled():
+            # Coding memory (SDK-1336) leaves the code graph alone.
+            raise _SkipAutoindex()
         code_outcome = autoindex_on_session_start(
             cwd,
             service_url,
@@ -1793,6 +1950,8 @@ async def _run_heavy(
         )
         if code_outcome:
             hook_log("code_autoindex", code_outcome)
+    except _SkipAutoindex:
+        pass
     except Exception as exc:
         hook_log("code_autoindex_error", {"error": str(exc)[:200]})
 
@@ -1800,6 +1959,23 @@ async def _run_heavy(
 
 
 async def _run_bootstrap(bootstrap: dict) -> None:
+    """Detached worker: set the session up (:func:`_bootstrap_session`).
+
+    The worker is the last owner of the session's setup, so however it ends
+    (refused, unhealthy server, an exception), a session ``prepare()`` never
+    ran for is handed to a later ``route()``. A prepared or backed-off state
+    is left alone (:func:`_project_memory_gave_up`).
+    """
+    try:
+        await _bootstrap_session(bootstrap)
+    finally:
+        _project_memory_gave_up(
+            str(bootstrap.get("dataset", "") or get_dataset(load_config())),
+            str(bootstrap.get("session_id", "") or ""),
+        )
+
+
+async def _bootstrap_session(bootstrap: dict) -> None:
     """Detached worker body.
 
     Two distinct concerns, deliberately decoupled:
@@ -1846,7 +2022,7 @@ async def _run_bootstrap(bootstrap: dict) -> None:
     #    boot single-flight. _run_heavy's _ensure_local_server_running is a
     #    no-op now that the server is healthy.
     try:
-        await _run_heavy(
+        _, _, registered = await _run_heavy(
             config,
             cwd,
             session_id,
@@ -1856,12 +2032,29 @@ async def _run_bootstrap(bootstrap: dict) -> None:
             managed_endpoint=False,
             boot_timeout=_SERVER_BOOT_DEADLINE_SECONDS,
         )
-        hook_log("bootstrap_complete", {"session_id": session_id})
+        hook_log("bootstrap_complete", {"session_id": session_id, "registered": bool(registered)})
     except Exception as exc:
         hook_log("bootstrap_failed", {"error": str(exc)[:300]})
 
 
 async def _start(payload: dict | None = None) -> dict:
+    """Session start (:func:`_start_session`).
+
+    Once project memory began, the session is this hook's to prepare until a
+    worker takes it over (the cloud worker, or a bootstrap that did spawn).
+    However the hook ends without that (memory offline, a failed registration,
+    an exception), a session ``prepare()`` never ran for is handed to a later
+    ``route()``; a prepared or backed-off state is left alone.
+    """
+    setup: dict = {}
+    try:
+        return await _start_session(payload, setup)
+    finally:
+        if setup.get("project_memory"):
+            _project_memory_gave_up(*setup["project_memory"])
+
+
+async def _start_session(payload: dict | None, setup: dict) -> dict:
     config = load_config()
     payload = payload or {}
     cwd = str(payload.get("cwd") or os.environ.get("CODEX_CWD") or os.getcwd())
@@ -1935,6 +2128,7 @@ async def _start(payload: dict | None = None) -> dict:
     from _project_memory import begin as begin_project_memory
 
     begin_project_memory(get_dataset(config), session_id, cwd)
+    setup["project_memory"] = (get_dataset(config), session_id)
     os.environ["COGNEE_SESSION_ID"] = session_id
     agent_session_name = conn_uuid
     dataset = get_dataset(config)
@@ -1996,6 +2190,14 @@ async def _start(payload: dict | None = None) -> dict:
             ),
         },
     )
+    # A shared local server keeps the distillation mode it booted with; say so
+    # when it differs from this session's coding memory setting (SDK-1336).
+    coding_note = _coding_server_note(
+        target_url,
+        server_live,
+        managed=managed_locked,
+        cloud_backend=config.get("_forced_backend") == "cloud",
+    )
     if managed_locked and target_url and not server_live:
         # Managed deployment is down: fail loudly, never fork a fallback brain.
         hook_log("managed_endpoint_down", {"base_url": target_url})
@@ -2030,7 +2232,8 @@ async def _start(payload: dict | None = None) -> dict:
             },
         }
     if will_boot and _LAZY_BOOTSTRAP:
-        _spawn_bootstrap(config, cwd, session_id, agent_session_name, session_key, dataset)
+        if _spawn_bootstrap(config, cwd, session_id, agent_session_name, session_key, dataset):
+            setup.pop("project_memory", None)
         user_id = os.environ.get("COGNEE_USER_ID", "")
     else:
         user_id, agent_api_key, ok = await _run_heavy(
@@ -2046,7 +2249,10 @@ async def _start(payload: dict | None = None) -> dict:
         if not ok:
             if _LAZY_BOOTSTRAP and target_url and _is_local_url(target_url) and not managed_locked:
                 # Inline attempt failed; retry the heavy path out of band.
-                _spawn_bootstrap(config, cwd, session_id, agent_session_name, session_key, dataset)
+                if _spawn_bootstrap(
+                    config, cwd, session_id, agent_session_name, session_key, dataset
+                ):
+                    setup.pop("project_memory", None)
             else:
                 return {}
 
@@ -2088,13 +2294,19 @@ async def _start(payload: dict | None = None) -> dict:
         file=sys.stderr,
     )
 
-    status_line = render_status_for_host(session_key)
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": status_line + _update_nudge_suffix(),
-        },
-    }
+    status_line = render_status_for_host(session_key, auto_recall_active(session_key))
+    return _with_system_note(
+        _with_system_note(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": status_line + _update_nudge_suffix(),
+                },
+            },
+            coding_note,
+        ),
+        _project_memory_note(dataset, session_id),
+    )
 
 
 def _update_nudge_suffix() -> str:
@@ -2125,6 +2337,86 @@ def _update_nudge_suffix() -> str:
         f"\n\nCognee update available {installed} → {latest} — run "
         "`codex plugin marketplace upgrade cognee` to update."
     )
+
+
+def _coding_server_note(
+    target_url: str, server_live: bool, *, managed: bool, cloud_backend: bool = False
+) -> str:
+    """The note when the server's distillation mode differs from, or may differ
+    from, this session's coding memory setting (SDK-1336), or ''.
+
+    A live local server the plugin spawned is read from its pidfile; one with no
+    pidfile record, a remote URL or a managed endpoint was not started by the
+    plugin, so a coding session is told to shut it down and restart the plugin.
+    Cognee Cloud (the cloud backend, ``*.cognee.ai``) is never asked. Never
+    restarts the server.
+    """
+    if not target_url:
+        return ""
+    local = _is_local_url(target_url)
+    try:
+        from _plugin_common import (
+            coding_server_note,
+            coding_unowned_server_note,
+            is_cognee_cloud_url,
+        )
+
+        coding = coding_memory_enabled()
+        if local and not managed:
+            if not server_live:
+                return ""
+            port = urllib.parse.urlparse(target_url).port or 80
+            note = coding_server_note(port, coding)
+        elif not coding or cloud_backend or is_cognee_cloud_url(target_url):
+            return ""
+        else:
+            note = coding_unowned_server_note(target_url, remote=not local, managed=managed)
+    except Exception as exc:
+        hook_log("coding_server_note_failed", {"error": str(exc)[:200]})
+        return ""
+    if note:
+        hook_log(
+            "coding_server_mode_mismatch",
+            {"base_url": target_url, "managed": managed, "coding": coding_memory_enabled()},
+        )
+    return note
+
+
+def _project_memory_gave_up(dataset: str, session_id: str) -> None:
+    """Session setup ended before prepare() and nothing retries it: let a later
+    route() prepare the session instead of holding its memory for good."""
+    try:
+        from _project_memory import allow_retry
+
+        allow_retry(dataset, session_id)
+    except Exception as exc:
+        hook_log("project_memory_retry_mark_failed", {"error": str(exc)[:200]})
+
+
+def _project_memory_note(dataset: str, session_id: str) -> str:
+    """The one-time note while this session's memory waits on the project tag check."""
+    try:
+        from _project_memory import pending_notice
+
+        return pending_notice(dataset, session_id)
+    except Exception:
+        # Best effort: the note never blocks startup.
+        return ""
+
+
+def _with_system_note(output: dict, note: str) -> dict:
+    """Append ``note`` to the SessionStart systemMessage (nested and top level)."""
+    if not note:
+        return output
+    result = dict(output or {})
+    hso = dict(result.get("hookSpecificOutput") or {})
+    hso.setdefault("hookEventName", "SessionStart")
+    existing = str(hso.get("systemMessage") or "").strip()
+    hso["systemMessage"] = f"{existing}\n\n{note}" if existing else note
+    result["hookSpecificOutput"] = hso
+    top = str(result.get("systemMessage") or "").strip()
+    result["systemMessage"] = f"{top}\n\n{note}" if top else note
+    return result
 
 
 def _apply_sync_notice(output: dict, payload: dict | None = None) -> dict:
@@ -2171,6 +2463,88 @@ def _apply_sync_notice(output: dict, payload: dict | None = None) -> dict:
     return result
 
 
+#: Said once per machine and dataset (SDK-1393): recall is auto by default, so
+#: a configured dataset no longer restricts it.
+RECALL_MODE_NOTICE = (
+    "Cognee: recall now searches every dataset you can read, not only `{dataset}` "
+    "(saves still go there). To keep recall on `{dataset}`, set "
+    "`COGNEE_PLUGIN_RECALL_MODE=pinned`, or ask to pin recall for this session. To "
+    "search one dataset once, name it in your request."
+)
+
+
+def _apply_recall_mode_notice(output: dict, payload: dict | None = None) -> dict:
+    """Tell a user whose configured dataset used to restrict recall that it no longer does.
+
+    Shown once per machine and dataset, in the message the user sees (not the
+    agent's context), when ``COGNEE_PLUGIN_DATASET`` names a non-default
+    dataset, ``COGNEE_PLUGIN_RECALL_MODE`` was never set (exported or in
+    ``~/.cognee/.env``) and this session has not pinned recall itself. Not on a
+    compaction, which lands mid-task.
+    """
+    if str((payload or {}).get("source") or "") == "compact":
+        return output
+    try:
+        import _plugin_common
+        from _recall_text import mark_notice_shown, notice_due
+        from config import _DEFAULTS
+
+        if os.environ.get("COGNEE_PLUGIN_RECALL_MODE", "").strip():
+            return output
+        dataset = str(load_config().get("dataset") or "").strip()
+        if not dataset or dataset == _DEFAULTS["dataset"]:
+            return output
+        if not _plugin_common.auto_recall_active(get_session_key()):
+            return output
+        # The resume notice's once-only marker, keyed by the dataset.
+        marker = f"recall-mode:{dataset}"
+        if not notice_due(_plugin_common._PLUGIN_DIR, marker, 1.0):
+            return output
+        mark_notice_shown(_plugin_common._PLUGIN_DIR, marker, 1.0)
+    except Exception as exc:
+        hook_log("recall_mode_notice_failed", {"error": str(exc)[:200]})
+        return output
+    hook_log("recall_mode_notice_shown", {"dataset": dataset})
+    message = RECALL_MODE_NOTICE.format(dataset=dataset)
+    result = dict(output or {})
+    hso = dict(result.get("hookSpecificOutput") or {})
+    hso.setdefault("hookEventName", "SessionStart")
+    existing = str(hso.get("systemMessage") or "").strip()
+    hso["systemMessage"] = f"{existing}\n\n{message}" if existing else message
+    result["hookSpecificOutput"] = hso
+    # The user sees the top-level systemMessage (where Claude Code documents it,
+    # and where the Antigravity adapter reads it).
+    top = str(result.get("systemMessage") or "").strip()
+    result["systemMessage"] = f"{top}\n\n{message}" if top else message
+    return result
+
+
+def _apply_rejected_key_notice(output: dict) -> dict:
+    """Say (once per host) that the workspace refuses the user's key.
+
+    A refused principal key ends the launch, so SessionStart is where the user
+    looks for the reason.
+    """
+    try:
+        from _plugin_common import rejected_key_notice
+
+        message = rejected_key_notice()
+    except Exception as exc:
+        hook_log("hook_notice_failed", {"source": "rejected_key_notice", "error": str(exc)[:200]})
+        return output
+    if not message:
+        return output
+    result = dict(output or {})
+    hso = dict(result.get("hookSpecificOutput") or {})
+    hso.setdefault("hookEventName", "SessionStart")
+    existing = str(hso.get("systemMessage") or "").strip()
+    hso["systemMessage"] = f"{existing}\n\n{message}" if existing else message
+    result["hookSpecificOutput"] = hso
+    top = str(result.get("systemMessage") or "").strip()
+    result["systemMessage"] = f"{top}\n\n{message}" if top else message
+    return result
+
+
 def main():
     # First run: leave a commented ~/.cognee/.env template so one-time config
     # has a documented file to land in. Values (if any) were already loaded
@@ -2201,6 +2575,20 @@ def main():
     except json.JSONDecodeError:
         payload = {}
 
+    coding = coding_memory_enabled()
+    if payload.get("source") == "compact":
+        # The matcher includes "compact" for coding memory only (SDK-1336): a
+        # compaction keeps the session, so nothing is set up again, and outside
+        # coding mode the hook stays the no-op it was before.
+        output = {}
+        if coding:
+            candidate, _source = resolve_session_key_from_payload(payload)
+            if candidate:
+                set_session_key(candidate)
+            output = _coding_session_start({}, payload)
+        print(json.dumps(output))
+        return
+
     # Keep SessionStart output as a valid empty hook result. Recall context is
     # injected on UserPromptSubmit, matching the original Codex hook contract.
     output = {}
@@ -2211,7 +2599,62 @@ def main():
         hook_log("session_start_exception", {"error": str(exc)[:200]})
     output = _apply_sync_notice(output, payload)
     output = _apply_host_python_warning(output)
+    output = _apply_key_limit_warning(output)
+    output = _apply_rejected_key_notice(output)
+    if coding:
+        output = _coding_session_start(output, payload)
+    else:
+        output = _apply_recall_mode_notice(output, payload)
     print(json.dumps(output))
+
+
+class _SkipAutoindex(Exception):
+    """Raised to skip the code-graph auto-index in coding memory mode."""
+
+
+def _coding_session_start(output: dict, payload: dict) -> dict:
+    """Coding memory (SDK-1336) at SessionStart.
+
+    After a compaction the lessons block is appended again (the compaction
+    dropped it); what the output already holds is kept. Otherwise this checks
+    once that the server takes the event times coding mode needs, says so when
+    it does not (memory is then off), and starts filling the lesson cache in the
+    background.
+    """
+    import _coding_memory
+
+    result = dict(output or {})
+    key = get_session_key()
+    cwd = str(payload.get("cwd") or "") or os.getcwd()
+    try:
+        with quiet_hook_output("session-start"):
+            support = _coding_memory.check_server_support(refresh=True, timeout=3.0)
+        if support.get("ok") is False:
+            notice = "Cognee coding memory is off: " + str(support.get("reason") or "")
+            top = str(result.get("systemMessage") or "").strip()
+            result["systemMessage"] = f"{top}\n{notice}".strip()
+        elif payload.get("source") == "compact" and key:
+            _coding_memory.reset_delivery(key)
+            with quiet_hook_output("session-start"):
+                block = _coding_memory.deliver(key, _coding_memory.last_request(key), cwd)
+            if block:
+                hso = dict(result.get("hookSpecificOutput") or {})
+                hso["hookEventName"] = "SessionStart"
+                existing = str(hso.get("additionalContext") or "").strip()
+                hso["additionalContext"] = f"{existing}\n\n{block}" if existing else block
+                result["hookSpecificOutput"] = hso
+        elif key:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location(
+                "send_unit", os.path.join(os.path.dirname(__file__), "send-unit.py")
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.spawn_warm(cwd)
+    except Exception as exc:
+        hook_log("coding_session_start_failed", {"error": str(exc)[:200]})
+    return result
 
 
 if __name__ == "__main__":

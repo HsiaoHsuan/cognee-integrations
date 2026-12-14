@@ -41,6 +41,23 @@ CI runs the same via `.github/workflows/ci.yml`; changes under
 `integrations/antigravity/`, or `integrations/tests/` all trigger this suite when
 the integration exists in the checkout.
 
+## Claude Code hooks-module tests
+
+`claude-code-hooks/` holds the tests of the Claude Code plugin's hooks module
+(`integrations/claude-code/hooks/register.ts`). They are TypeScript tests for
+`claude plugin test`, not part of the pytest suite, and they live here so they
+are not shipped inside the plugin folder.
+
+`claude plugin test` only finds tests inside the plugin folder, so run them
+with the script, which copies the plugin and the tests into a temporary folder
+first:
+
+```
+integrations/tests/claude-code-hooks/run.sh
+```
+
+It needs the `claude` CLI on PATH. CI does not run these tests.
+
 ## Ground truth (verified against the scripts)
 
 | | `claude-code` | `codex` | `antigravity` |
@@ -65,7 +82,8 @@ Divergences are named by a declared flag on `Suite`, never inferred from
 | `has_single_submit_improve` | `True` | `True` | `False` | one improve submit per trigger (SDK-594): no plugin-side improve lock, no busy re-submit, no post-improve status poll, failure backoff, `run_session_improve_detailed`, no shutdown improve in the idle watcher |
 | `host_stem` | `claude` | `codex` | `agy` | `_proc`'s Windows ancestry match |
 | `has_local_sdk_recall` | `False` | `False` | `True` | `session-context-lookup.py` keeps an in-process `cognee.recall` branch next to HTTP; its concurrent fan-out is driven in both modes |
-| `has_cross_dataset_search` | `True` | `True` | `False` | the cross-dataset search flow: `list_readable_datasets` / `cached_readable_datasets`, `list-datasets.py`, the prompt hook's "Other Cognee datasets you can search" hint on every answered prompt, `cognee-search.sh --dataset-id` forcing a foreign dataset to a graph-only read |
+| `has_cross_dataset_search` | `True` | `True` | `False` | the cross-dataset search flow: `list_readable_datasets`, `list-datasets.py`, `cognee-search.sh --dataset-id` reading a foreign dataset graph-only, without the session id (the prompt hook no longer offers other datasets: recall is auto, SDK-1393) |
+| `asks_before_code_index` | `True` | `False` | `False` | session start asks before a new repository is indexed (`_code_graph.index_offer`, the recorded "never", `cognee-index-repo.sh --decline`), and a remote server is sent the checkout's git remote URL instead of a path; the other hosts index a new repository unasked on a local server and skip a remote one |
 
 A flag is retired once every registered suite agrees on it. `has_background_remember`,
 `has_improve_pipeline_polling` and `has_elapsed_ms_helper` were all `True` everywhere

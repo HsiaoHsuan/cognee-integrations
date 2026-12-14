@@ -6,6 +6,11 @@ Names cover current hooks, configuration, transcript cleanup, and both watchers.
 
 | Logger and legacy name | Canonical name |
 |---|---|
+| `hook:context_lookup_machine_prompt_skipped` | `recall.lookup_machine_prompt_skipped` |
+| `clear-transcript-context:claude_context_cleared` | `transcript.cleared` |
+| `clear-transcript-context:clear_context_failed` | `transcript.failed` |
+| `clear-transcript-context:clear_context_invalid_payload` | `transcript.invalid_payload` |
+| `clear-transcript-context:clear_context_skipped_stop_hook_active` | `transcript.skip_active` |
 | `config:dataset_name_sanitized` | `config.dataset_name_sanitized` |
 | `config:default_user_resolve_failed` | `config.default_user_resolve_failed` |
 | `config:git_branch_lookup_failed` | `config.git_branch_lookup_failed` |
@@ -35,6 +40,7 @@ Names cover current hooks, configuration, transcript cleanup, and both watchers.
 | `hook:agent_lifecycle_error` | `agent.lifecycle_error` |
 | `hook:agent_lifecycle_unsupported` | `agent.lifecycle_unsupported` |
 | `hook:agent_register_failed` | `agent.register_failed` |
+| `hook:dataset_ensure_before_register_failed` | `agent.dataset_ensure_before_register_failed` |
 | `hook:agent_register_result` | `agent.register_result` |
 | `hook:agent_unregister_failed` | `agent.unregister_failed` |
 | `hook:agent_unregister_result` | `agent.unregister_result` |
@@ -87,6 +93,7 @@ Names cover current hooks, configuration, transcript cleanup, and both watchers.
 | `hook:context_lookup_missing_session_key` | `recall.lookup_missing_session_key` |
 | `hook:context_lookup_session_key` | `recall.lookup_session_key` |
 | `hook:context_lookup_short_prompt` | `recall.lookup_short_prompt` |
+| `hook:context_lookup_sanitize_failed` | `recall.lookup_sanitize_failed` |
 | `hook:credits_fetch_empty` | `credits.fetch_empty` |
 | `hook:credits_fetch_failed` | `credits.fetch_failed` |
 | `hook:credits_marker_write_failed` | `credits.marker_write_failed` |
@@ -101,6 +108,11 @@ Names cover current hooks, configuration, transcript cleanup, and both watchers.
 | `hook:dataset_ensure_redirect_failed` | `dataset.ensure_redirect_failed` |
 | `hook:dataset_ensured` | `dataset.ensured` |
 | `hook:dataset_switched` | `dataset.switched` |
+| `hook:recall_mode_set` | `recall.mode_set` |
+| `hook:recall_mode_invalid` | `recall.mode_invalid` |
+| `hook:recall_auto_route_error` | `recall.auto_route_error` |
+| `hook:recall_mode_notice_failed` | `recall.mode_notice_failed` |
+| `hook:recall_mode_notice_shown` | `recall.mode_notice_shown` |
 | `hook:launch_dataset_ids_skipped` | `launch.dataset_ids_skipped` |
 | `hook:dim_check_error` | `dim.check_error` |
 | `hook:drain_backoff_write_failed` | `drain.backoff_write_failed` |
@@ -327,7 +339,10 @@ Names cover current hooks, configuration, transcript cleanup, and both watchers.
 | `hook:sync_worker_detached` | `lifecycle.sync_worker_detached` |
 | `hook:control_plane_request_failed` | `shared_memory.control_plane_request_failed` |
 | `hook:plugin_agent_provisioned` | `plugin.agent_provisioned` |
-| `hook:plugin_disconnect_failed` | `plugin.disconnect_failed` |
+| `hook:plugin_capability_probe_failed` | `plugin.capability_probe_failed` |
+| `hook:plugin_identity_blocked` | `plugin.identity_blocked` |
+| `hook:plugin_identity_reprovisioned` | `plugin.identity_reprovisioned` |
+| `hook:plugin_key_revoke_failed` | `plugin.key_revoke_failed` |
 | `hook:plugin_identity_rejected_fallback` | `plugin.identity_rejected_fallback` |
 | `hook:plugin_identity_reverted` | `plugin.identity_reverted` |
 | `hook:plugin_identity_skipped` | `plugin.identity_skipped` |
@@ -350,3 +365,5 @@ Names cover current hooks, configuration, transcript cleanup, and both watchers.
 | `hook:plugin_provision_retry_after_update` | `plugin.provision_retry_after_update` |
 
 - `capture.trace_skipped_low_signal`: cloud trace omitted as low signal; counted in stats.
+
+`recall.lookup_machine_prompt_skipped` records only a fixed `reason` (the envelope tag or host-prefix category); it never includes the prompt. Count it to measure automatic recalls avoided. Mixed envelopes that retain user text, including `command-args`, are not counted as skips.

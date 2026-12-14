@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 import time
 from pathlib import Path
 
-from . import catalog, code_graph, recap, update_check
-from .config import DEFAULT_LOCAL_PORT, config_path, load_config, resolve_local_roots
+from . import catalog, code_graph, recap, runtime_env, update_check
+from .config import (
+    DEFAULT_LOCAL_PORT,
+    LOCAL_COGNEE_REQUIREMENT,
+    RECALL_MODE_PINNED,
+    config_path,
+    configured_dataset_name,
+    effective_recall_mode,
+    load_config,
+    recall_mode_is_set,
+    resolve_local_roots,
+)
 
 
 def _provider_active() -> bool:
@@ -74,10 +83,11 @@ def _print_status(args) -> None:
     print("\nCognee memory")
     print("-" * 40)
     print(f"  Active provider: {'yes' if _provider_active() else 'no'}")
-    print(f"  Cognee package:  {'installed' if importlib.util.find_spec('cognee') else 'missing'}")
+    print(f"  Local runtime:   {_runtime_status()}")
     print(f"  Plugin version:  {plugin_version or '(unknown)'}")
     print(f"  Mode:            {'remote' if cfg.get('service_url') else 'local'}")
     print(f"  Dataset:         {cfg.get('dataset')}")
+    print(f"  Recall:          {_recall_status(cfg)}")
     print(f"  Config:          {path or '(unknown)'}")
     print(f"  Service URL:     {cfg.get('service_url') or '(none)'}")
     print(f"  LLM key:         {'set' if cfg.get('llm_api_key') else 'missing'}")
@@ -100,6 +110,17 @@ def _print_status(args) -> None:
         if hint:
             print(f"  Update:          {hint}")
     print()
+
+
+def _recall_status(cfg) -> str:
+    """The configured recall mode in effect, and why when no mode is set."""
+    mode = effective_recall_mode(cfg)
+    if recall_mode_is_set(cfg) or mode != RECALL_MODE_PINNED:
+        return mode
+    return (
+        f"pinned to {configured_dataset_name(cfg.get('dataset'))} (the configured dataset, no "
+        "recall mode set; `recall_mode: auto` in cognee.json lets Cognee pick)"
+    )
 
 
 def _print_version(args) -> None:
@@ -149,6 +170,117 @@ def _connect_backend():
     )
     backend.connect(url=local_url, api_key="", timeout=30)
     return backend
+
+
+# -- plugin agent keys -------------------------------------------------------
+#
+# Every machine a cognee plugin (Claude Code, Codex, ...) runs on holds its own
+# API key for that plugin's agent (cognee#6113). The server caps them; when an
+# agent is full of keys still in use, a new machine is refused one and runs on
+# the user's personal key until an old machine's key is revoked. These commands
+# are how a Hermes user frees a slot — for any plugin agent of their user, since
+# Hermes itself registers as the principal and provisions no agent.
+
+#: Plugins whose agents are listed when the server's own listing cannot be read.
+FALLBACK_PLUGIN_KEYS = ("claude-code", "codex", "opencode", "openclaw", "mcp", "api", "desktop")
+
+
+def _known_plugin_keys(backend) -> list[str]:
+    try:
+        status = backend._request("GET", "/api/v1/integrations/status", timeout=20)
+        rows = (status.get("plugins") if isinstance(status, dict) else None) or []
+        keys = [str(r.get("key") or "") for r in rows if isinstance(r, dict)]
+        keys = [k for k in keys if k]
+        if keys:
+            return keys
+    except Exception:
+        pass
+    return list(FALLBACK_PLUGIN_KEYS)
+
+
+def _plugin_keys(backend, plugin: str) -> list[dict]:
+    """``plugin``'s agent keys, or [] when the server has no key routes for it."""
+    from .http_backend import CogneeHttpError
+
+    try:
+        body = backend._request("GET", f"/api/v1/integrations/plugins/{plugin}/keys", timeout=20)
+    except CogneeHttpError as exc:
+        if exc.status in (404, 405):
+            return []
+        raise
+    rows = body.get("keys") if isinstance(body, dict) else None
+    return [
+        {
+            "plugin": plugin,
+            "id": str(r.get("id") or ""),
+            "label": str(r.get("label") or ""),
+            "created_at": str(r.get("created_at") or r.get("createdAt") or ""),
+            "last_used_at": str(r.get("last_used_at") or r.get("lastUsedAt") or ""),
+        }
+        for r in rows or []
+        if isinstance(r, dict)
+    ]
+
+
+def sort_keys_by_last_use(rows: list[dict]) -> list[dict]:
+    """Most recently used first; never-used keys last, newest of those first."""
+    return sorted(
+        rows,
+        key=lambda r: (1, r["last_used_at"]) if r["last_used_at"] else (0, r["created_at"]),
+        reverse=True,
+    )
+
+
+def _fmt_stamp(value: str) -> str:
+    return value.replace("T", " ")[:16] if value else "never"
+
+
+def _run_keys_list(args) -> int:
+    backend = _connect_backend()
+    try:
+        plugin = str(getattr(args, "plugin", "") or "")
+        rows = []
+        for key in [plugin] if plugin else _known_plugin_keys(backend):
+            rows.extend(_plugin_keys(backend, key))
+        rows = sort_keys_by_last_use(rows)
+    finally:
+        backend.close()
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "keys": rows}))
+        return 0
+    if not rows:
+        print("No plugin agent keys" + (f" for {plugin!r}." if plugin else "."))
+        return 0
+    print(f"{'#':>2}  {'last used':<16}  {'created':<16}  {'plugin':<12}  id")
+    for n, row in enumerate(rows, 1):
+        print(
+            f"{n:>2}  {_fmt_stamp(row['last_used_at']):<16}  {_fmt_stamp(row['created_at']):<16}  "
+            f"{row['plugin']:<12}  {row['id']}"
+        )
+    print("\nRevoke one: hermes cognee keys revoke <id> --plugin <plugin>")
+    return 0
+
+
+def _run_keys_revoke(args) -> int:
+    from .http_backend import CogneeHttpError
+
+    plugin, key_id = str(args.plugin), str(args.key_id)
+    backend = _connect_backend()
+    try:
+        backend._request(
+            "DELETE", f"/api/v1/integrations/plugins/{plugin}/keys/{key_id}", timeout=20
+        )
+    except CogneeHttpError as exc:
+        if exc.status == 404:
+            print(
+                f"No key {key_id} on the {plugin!r} agent (already revoked, or another plugin's)."
+            )
+            return 3
+        raise
+    finally:
+        backend.close()
+    print(f"Revoked key {key_id} of the {plugin!r} agent.")
+    return 0
 
 
 def _run_index_repo(args) -> int:
@@ -272,7 +404,7 @@ def _run_setup(args) -> None:
         cmd_setup_provider("cognee")
     except Exception as exc:
         print(f"Could not launch Hermes memory setup: {exc}")
-        print("Run: hermes memory setup")
+        print("Run: hermes memory setup cognee")
 
 
 def _print_install(args) -> None:
@@ -280,28 +412,96 @@ def _print_install(args) -> None:
     name = catalog.catalog_name()
     if name:
         print(f"\nManaged by the Hermes catalog. Update with: hermes plugins update {name}")
-        print("Run `hermes memory setup` to configure Cognee.\n")
+        print("Run `hermes memory setup cognee` to make Cognee your memory provider.\n")
         return
-    print("\nInstall via the Hermes catalog (available after catalog acceptance):")
+    print("\nInstall via the Hermes catalog:")
     print("  hermes plugins install cognee")
-    print("  hermes plugins enable cognee")
-    print("  hermes memory setup")
+    print("  hermes memory setup cognee   # selects Cognee as the memory provider")
     print("  # Updates: hermes plugins update cognee")
     print("\nInstall via pip:")
     print("  pip install cognee-integration-hermes-agent")
     print("  cognee-hermes-install     # copies the plugin into $HERMES_HOME/plugins")
-    print("  hermes memory setup")
+    print("  hermes memory setup cognee")
     print("  # Updates: pip install -U cognee-integration-hermes-agent, then cognee-hermes-install")
     print("\nInstall from a checkout into a Hermes home without an existing Cognee plugin:")
     print("  mkdir -p ~/.hermes/plugins/cognee")
     print(f"  cp -R {here}/. ~/.hermes/plugins/cognee/")
-    print("  hermes memory setup\n")
+    print("  hermes memory setup cognee")
+    print(f"\nLocal mode runtime: hermes cognee install-runtime ({LOCAL_COGNEE_REQUIREMENT}).\n")
+
+
+def _runtime_status() -> str:
+    python = runtime_env.runtime_python()
+    if python:
+        return f"ready ({runtime_env.LOCAL_COGNEE_REQUIREMENT}, {runtime_env.VENV_DIR})"
+    if runtime_env.server_python():
+        version = runtime_env.hermes_env_cognee_version()
+        return f"cognee {version} installed in Hermes's environment"
+    outdated = runtime_env.outdated_requirement() or runtime_env.hermes_env_outdated()
+    if outdated:
+        where = (
+            runtime_env.VENV_DIR if runtime_env.outdated_requirement() else "Hermes's environment"
+        )
+        return (
+            f"outdated ({outdated}, {where}): local mode is off until you "
+            f"install {runtime_env.LOCAL_COGNEE_REQUIREMENT} with: hermes cognee install-runtime"
+        )
+    return "not installed (local mode: hermes cognee install-runtime)"
+
+
+def _confirm(question: str) -> bool:
+    """A yes/no question answered at the terminal; blank is yes, no answer is no."""
+    try:
+        answer = input(f"{question} (y/n) [y]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in {"", "y", "yes"}
+
+
+def _install_runtime(args) -> int:
+    # Say what will be stopped before stopping it: the server is shared, and
+    # another cognee plugin may be using it right now.
+    servers = runtime_env.servers_to_stop()
+    if servers and not getattr(args, "yes", False):
+        print(runtime_env.stop_notice(servers))
+        if not sys.stdin.isatty():
+            print("Nothing was stopped or installed. Re-run with --yes to go ahead.")
+            return 1
+        if not _confirm("Continue?"):
+            print("Nothing was stopped or installed.")
+            return 1
+    elif servers:
+        print(runtime_env.stop_notice(servers))
+    try:
+        runtime_env.install_runtime()
+    except runtime_env.RuntimeInstallError as exc:
+        print(f"Could not install the cognee runtime: {exc}")
+        return 1
+    print(
+        "Start a new hermes session to use local mode. A local cognee server another "
+        "cognee plugin started on an older cognee is not stopped for you; until it is "
+        "replaced, Hermes reports Cognee as unavailable."
+    )
+    return 0
+
+
+def _remove_runtime(args) -> int:
+    if runtime_env.remove_runtime():
+        print(f"Removed the cognee runtime at {runtime_env.VENV_DIR}.")
+        print("A local server it started keeps running until it exits; data in ~/.cognee is kept.")
+    else:
+        print("No cognee runtime installed.")
+    return 0
 
 
 def cognee_command(args) -> None:
     sub = getattr(args, "cognee_command", None)
     if sub == "setup":
         _run_setup(args)
+    elif sub == "install-runtime":
+        raise SystemExit(_install_runtime(args))
+    elif sub == "remove-runtime":
+        raise SystemExit(_remove_runtime(args))
     elif sub == "config":
         _print_config(args)
     elif sub == "install":
@@ -310,6 +510,9 @@ def cognee_command(args) -> None:
         _print_version(args)
     elif sub == "index-repo":
         raise SystemExit(_run_index_repo(args))
+    elif sub == "keys":
+        action = getattr(args, "keys_command", None)
+        raise SystemExit(_run_keys_revoke(args) if action == "revoke" else _run_keys_list(args))
     elif sub in recap.RECAP_KINDS:
         raise SystemExit(_run_recap(args))
     else:
@@ -328,6 +531,24 @@ def register_cli(subparser) -> None:
     subs.add_parser("setup", help="Run Hermes memory setup for Cognee")
     subs.add_parser("config", help="Print Cognee plugin config with secrets redacted")
     subs.add_parser("install", help="Print installation commands")
+    install_runtime = subs.add_parser(
+        "install-runtime",
+        help="Install the private cognee environment local mode runs its server from",
+        description=(
+            "Install or upgrade the private cognee environment local mode runs its server "
+            "from. A local cognee server this plugin started is stopped first (SIGTERM, "
+            "never SIGKILL), after asking; other cognee plugins using it restart it on their "
+            "next request. If a cognee server still answers on the local port, nothing is "
+            "changed and the command says which process to stop."
+        ),
+    )
+    install_runtime.add_argument(
+        "--yes",
+        action="store_true",
+        help="Stop a running local server this plugin started without asking (needed "
+        "without a terminal)",
+    )
+    subs.add_parser("remove-runtime", help="Delete the private cognee environment")
     version = subs.add_parser("version", help="Show plugin version and update availability")
     version.add_argument(
         "--check-updates",
@@ -353,6 +574,21 @@ def register_cli(subparser) -> None:
         default=0.0,
         metavar="SECONDS",
         help="Wait up to SECONDS for the indexing pipeline to finish",
+    )
+    keys = subs.add_parser(
+        "keys",
+        help="List or revoke the per-machine API keys of your cognee plugin agents",
+    )
+    keys_subs = keys.add_subparsers(dest="keys_command")
+    keys_list = keys_subs.add_parser(
+        "list", help="List keys, most recently used first (every plugin agent by default)"
+    )
+    keys_list.add_argument("--plugin", default="", help="One plugin's agent (e.g. claude-code)")
+    keys_list.add_argument("--json", action="store_true")
+    keys_revoke = keys_subs.add_parser("revoke", help="Revoke one key by id")
+    keys_revoke.add_argument("key_id")
+    keys_revoke.add_argument(
+        "--plugin", required=True, help="The plugin whose agent holds the key (e.g. claude-code)"
     )
     recap_help = {
         "standup": "What was worked on and left open (default: last 24h)",

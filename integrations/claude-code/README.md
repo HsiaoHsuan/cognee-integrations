@@ -10,7 +10,7 @@
   </p>
 </div>
 
-# Cognee Memory Plugin for Claude Code
+# Cognee Memory for Claude Code
 
 Adds persistent memory to Claude Code through Cognee.
 
@@ -28,7 +28,8 @@ runs no code from anywhere else.
 filtered by the [capture controls](#automatic-capture-controls)), and Claude's
 answers, plus a short memory anchor before compaction. Credentials, private keys and
 database URLs are redacted before anything is stored or uploaded, and `.env`,
-credential and key files are never captured. `COGNEE_CAPTURE=false` turns automatic
+credential and key files are never captured. Text you wrap in `<private>…</private>`
+never leaves the hooks; see [private spans](#private-spans). `COGNEE_CAPTURE=false` turns automatic
 capture off; recall and explicit remember keep working.
 
 **Where it goes.** To the Cognee server you configure, and nowhere else.
@@ -43,10 +44,15 @@ capture off; recall and explicit remember keep working.
 Memory is kept until you delete it (the `cognee-forget` skill, or deleting the
 dataset). The plugin never expires server-side memory on its own.
 
-**Other network calls.** Local mode installs `cognee==1.6.5` from PyPI into
-`~/.cognee-plugin/venv` once. The background idle watcher fetches this repository's
-`marketplace.json` from `raw.githubusercontent.com` at most hourly to offer updates
-(`COGNEE_UPDATE_CHECK=off`). No telemetry, no analytics: nothing is sent to
+**Other network calls.** Local mode installs `cognee==1.6.6` from PyPI into
+`~/.cognee-plugin/venv` once. The install is `scripts/session-start.py`, which runs
+`uv pip install` with that pinned version (a `uv` already on PATH, or the copy an
+earlier plugin version left under `~/.cognee-plugin/uv`), or `python -m pip install`
+in a venv built from a Python 3.10–3.14 already on the machine when there is no
+`uv`. Neither `uv` nor a Python is ever downloaded, and nothing fetched is piped
+into a shell. Cloud mode installs nothing. The background idle watcher fetches this
+repository's `marketplace.json` from `raw.githubusercontent.com` at most hourly to
+offer updates (`COGNEE_UPDATE_CHECK=off`). No telemetry, no analytics: nothing is sent to
 Anthropic, Cognee or any third party beyond the calls above.
 
 **Claude settings.** In cloud mode the plugin disables native auto-memory unless
@@ -56,8 +62,11 @@ files are retained. See [Memory preference](#memory-preference).
 
 **Stored locally.** `~/.cognee-plugin/claude-code/` (logs, status markers, buffered
 turns, swept automatically; see [Logs and state](#logs-and-state)),
-`~/.cognee-plugin/venv/`, `~/.cognee-plugin/api_key.json`, and your settings in
-`~/.cognee/.env`.
+`~/.cognee-plugin/venv/`, `~/.cognee-plugin/api_key.json`,
+`~/.cognee-plugin/rejected-api-keys/` (one file per key a workspace refused, named by a
+hash of the address and key; the key is paused for 24 hours, and deleting a file, or the
+folder, sends it again at once), and
+your settings in `~/.cognee/.env`.
 
 **Settings it writes.** One entry, and only where it is needed: in a session
 whose status row the hooks module draws above the prompt, nothing is written;
@@ -67,7 +76,12 @@ installs the `statusLine` entry in `~/.claude/settings.json` that draws the line
 below the prompt, and refreshes it when the plugin moved. Only an entry whose
 command runs the plugin's own `cognee-statusline.sh` is ever written or
 replaced; a status line you set yourself is never touched. Nothing else in your
-Claude Code settings is touched.
+Claude Code settings is touched. The entry is one file for every session, and
+each session start writes what its own session needs: with two sessions open at
+once where only one has the module (an older CLI beside the Desktop app, a
+`--safe-mode` session beside a normal one), the one with the module removes the
+entry and the one without puts it back, so the line below the prompt in the
+session without the module can go away until its next session start.
 
 **Claude's own files.** The plugin reads the hook payloads Claude Code sends it, not
 your transcript or Claude Code's memory files, and writes to neither.
@@ -76,30 +90,72 @@ your transcript or Claude Code's memory files, and writes to neither.
 [Claude Code mod](https://code.claude.com/docs/en/plugins/mods/overview)) that draws
 the memory status row above the prompt (in a terminal and in the Desktop app),
 shows what memory is doing while it works, makes the dataset name a picker and
-serves two tools Claude can call directly. On its own it reads one file, the
-plugin's own activity marker under `~/.cognee-plugin/claude-code/phase/`, writes
-one, `band/<session>.json`, which tells the settings-file status line to stay
-quiet for that session, and runs one program, the plugin's own status-line
-renderer (`scripts/cognee_statusline_render.py --json`, local, no network), on
-the events the hooks fire. On your explicit action in the fix dialog it also runs
-`cognee-doctor.sh` (read-only diagnostics) and appends a value you typed to
-`~/.cognee/.env`. Everything else it runs is one of this
-folder's scripts, on your action or Claude's: `switch-dataset.py --list` once when
-the band is first drawn and `switch-dataset.py <name>` when you pick a dataset or
-run `/cognee-dataset <name>`; the `search` tool runs `cognee-search.sh` (and
-`recall-trim.py` on its output); the `remember` tool runs `cognee-remember.sh`.
-Those are the same programs the skills
-run, with the same server traffic. The module itself makes no network requests,
-writes no settings, reads only `HOME` / `USERPROFILE` from the environment, and
-answers only its own two tools. `claude plugin validate` lists exactly that.
+serves two tools Claude can call directly. Everything it does, in full:
+
+- *Files it reads.* One: the plugin's own activity marker,
+  `~/.cognee-plugin/claude-code/phase/<session>.json`, which the settings hooks
+  write. Before the first prompt it reads nothing else of yours: not your
+  transcript, not your files, not Claude Code's memory. The `remember` tool reads
+  the size of a file Claude asks it to store, and the script it runs uploads that
+  file (see below).
+- *Files it writes.* One, `~/.cognee-plugin/claude-code/band/<session>.json`
+  (`{session_id, at, plugin}`), and only while the status row is on. It tells
+  the plugin's own settings-file status line (`cognee-statusline.sh`) to print
+  nothing for that session, so the row is not drawn twice; no other program reads
+  it. The state folder is the fixed path `~/.cognee-plugin/claude-code`; `HOME`
+  (`USERPROFILE` on Windows) is the only part read at runtime. In the fix dialog,
+  on your explicit action, a value you typed is appended to `~/.cognee/.env`
+  (created `0600`) through `scripts/_env_file.py --append <NAME>`, the value on
+  stdin, never on the command line.
+- *Programs it starts.* Only the plugin's own Python scripts, each named in full
+  at its call site and started directly, never through a shell, a
+  `-c` or heredoc script, or a script name built at runtime. The interpreter is
+  the first of `python3`, `python`, `py` that starts (the same order the settings
+  hooks use: `python3` on macOS and Linux, `python` or `py` on Windows); the one
+  that answered last is tried first. The scripts and when they run:
+
+  | Script | When | Network |
+  |---|---|---|
+  | `scripts/cognee_statusline_render.py --json` | on the events the hooks fire, to draw the row | none |
+  | `scripts/switch-dataset.py --list --json` | once when the row is first drawn | lists your datasets on the Cognee server |
+  | `scripts/switch-dataset.py <name> --json` | you pick a dataset or run `/cognee-dataset <name>` (`pin` for the dataset in use, `auto`, or a dataset's id when it is named `pin`) | moves the session to that dataset on the Cognee server; `pin` and `auto` only set the recall mode |
+  | `scripts/cognee_search.py <query> <top_k> --graph\|--code [--dataset-id <id> [--user-picked]]` | Claude calls the `search` tool | `POST /api/v1/recall` on the Cognee server, plus `GET /api/v1/agents/connections/me` first when no session id is on record for this launch |
+  | `scripts/recall-trim.py --query <query>` | on the search result, before Claude sees it | none |
+  | `scripts/cognee_remember.py <text>\|--file <path> --node-set <set>` | Claude calls the `remember` tool | `POST /api/v1/remember` on the Cognee server |
+  | `scripts/doctor.py` | you press **run doctor** in the fix dialog | `GET /health` on the Cognee server. Locally it also asks each candidate Python (the plugin venv's, then the `python3.x` on PATH) for its version with a fixed one-line `-c` probe |
+  | `scripts/_env_file.py --append <NAME>` | you save a value in the fix dialog | none |
+
+  "The Cognee server" is the one you configured: `http://localhost:8011` in local
+  mode, `COGNEE_BASE_URL` in cloud mode. When that server cannot be reached,
+  `cognee_search.py` and `cognee_remember.py` fall back to the local `cognee-cli`,
+  if it is installed. These are the same scripts the skills run
+  (`cognee-search.sh` and `cognee-remember.sh` are one-line wrappers around them),
+  with the same server traffic.
+- *What it sends, and where.* The module itself makes no network requests. What
+  leaves the machine is the traffic of the scripts above: the search query, or the
+  text or file Claude asked to remember, goes to the Cognee server you configured,
+  authenticated with your Cognee key; the dataset listing and switch go to the same
+  server. Nothing goes anywhere else.
+- *Tool calls it answers.* Only its own two tools, which it registers:
+  `mcp__cognee-memory__search` (runs `cognee_search.py`) and
+  `mcp__cognee-memory__remember` (runs `cognee_remember.py`), each when Claude calls
+  it. `tools: false` in the plugin options leaves both unregistered. Its catch-all
+  `tool.call` hook answers nothing: it hands every other call straight on to the
+  real tool (`next(e)`) and only watches the activity marker afterwards.
+- *Environment.* It reads `HOME`, `USERPROFILE` and `COGNEE_STATUSLINE_THEME`, and
+  writes nothing. It writes no settings. `claude plugin validate` lists exactly
+  this.
 
 **Background processes.** Detached helpers that outlive a hook: the idle watcher and
 exit watcher (session sync and status), and in local mode the cognee server and,
 when enabled, the Claude observer shim. All are scripts from this folder.
 
 **Credentials it reads.** `COGNEE_API_KEY`, `COGNEE_BASE_URL` and `LLM_API_KEY` from
-`~/.cognee/.env` or the environment. The API key goes only to the Cognee server you
-configured; the LLM key only to the local server's process.
+`~/.cognee/.env` or the environment, plus the plugin's own key files:
+`~/.cognee-plugin/claude-code/agent_key.json` (the plugin's own identity,
+provisioned on your Cognee server) and `~/.cognee-plugin/api_key.json` (a key cached
+from an earlier mint). The order is under [Auth](#auth). The API key goes only to
+the Cognee server you configured; the LLM key only to the local server's process.
 
 **Your Claude subscription.** In local mode with no `LLM_API_KEY` set and the
 `claude` CLI on PATH, the server's own LLM calls (cognify, improve) run as
@@ -214,20 +270,34 @@ Key resolution order for data-plane traffic:
 Provisioning policy:
 - `COGNEE_PLUGIN_IDENTITY` selects the identity policy:
   - `auto` (default) — an identity **in service of shared agent memory** (below). When
-    shared memory is on, session start provisions one (create-only, never rotating a key
-    another machine holds), wires the shared role, and pins the canonical dataset; if that
+    shared memory is on, session start provisions one (never revoking a key
+    another machine holds — see "Keys and multiple machines" below), wires the shared role, and pins the canonical dataset; if that
     wiring cannot be done (older server, not the tenant owner, tenant-less user who already
     owns data) the plugin stays on the principal key and says why in `cognee-doctor`. With
     shared memory off it stays on the principal.
   - `true` — explicit identity: provisioning is required and never falls back to the owner.
-    Servers without the SDK's `create_only` capability, a cached credential bound to another
-    principal, or rejected credentials stop with an error instead of rotating keys or
-    silently using the owner's authority.
+    A server that does not add plugin keys per machine, an identity at its key limit, a
+    cached credential bound to another principal, or rejected credentials that cannot be
+    replaced stop with an error instead of revoking keys or silently using the owner's
+    authority.
   - `false` — principal mode; a cached identity is ignored.
-- A cached credential is bound to its server and principal. Under `auto`, a credential the
-  server rejected or that belongs to another account is not used and the plugin runs as
-  the principal (logged); under `true` that is an error, and reconnecting a revoked
-  identity requires explicit reconnection.
+- A cached credential is bound to its server and principal. A credential that belongs to
+  another account is never used.
+- **Keys and multiple machines.** Every machine holds its own key for the plugin's agent.
+  The plugin provisions only against a cognee server whose provision route adds keys and
+  never revokes one (it advertises `x-cognee-additive-plugin-keys`; cognee#6113). On older
+  servers, where provisioning would log every other machine out, the plugin runs as the
+  principal.
+  - A new machine never logs out another. When the agent is full, the server prunes keys
+    unused for 30 days (24 hours if never used) to make room.
+  - A key the server rejects (401: revoked from the dashboard, or pruned) is replaced in the
+    same session start. A refused registration (403) never discards a working key.
+  - A full agent (10 keys in use) makes the plugin run as the principal. Every session start
+    then warns about it, and the doctor's Memory Sharing line names the key limit, until
+    this machine gets its own key. Free a slot with the `cognee-keys` skill: it lists the
+    agent's keys most recently used first (this machine's marked), and revokes the one you
+    choose (`scripts/plugin-keys.py list` / `revoke <id>`; `--all` covers every plugin
+    agent of your user).
 - Use dataset UUIDs for shared write targets. Dataset switching checks effective write
   permissions. Set `COGNEE_PLUGIN_READ_DATASET_IDS` to a JSON array of allowed UUIDs for
   graph recall across datasets you granted yourself; it takes precedence over the datasets
@@ -271,7 +341,7 @@ setting only matters once an identity exists.
 | `COGNEE_PLUGIN_IDENTITY` \ `COGNEE_SHARED_AGENT_MEMORY` | `true` (default) | `false` |
 |---|---|---|
 | `auto` (default) | **Shared memory, graceful.** Provisions an identity when the server allows it, wires the shared role, and falls back to your principal key whenever that cannot be done. | **Principal, unless already provisioned.** A fresh install never provisions (`auto` provisions only in service of sharing). An identity provisioned earlier is kept, leaves the shared role, and writes to its own private dataset. |
-| `true` | **Shared memory, strict.** Same wiring; any obstacle (no `create_only` support, a credential bound to another principal, a rejected key) is an error — never a silent fall back to the owner's key. | **Separated identities, strict.** Each plugin is its own agent with its own private memory, blind to your other datasets. This is the isolation mode: a leaked or revoked plugin key affects only that plugin. |
+| `true` | **Shared memory, strict.** Same wiring; any obstacle (a server that does not add plugin keys per machine, an identity at its key limit, a credential bound to another principal, a rejected key that cannot be replaced) is an error — never a silent fall back to the owner's key. | **Separated identities, strict.** Each plugin is its own agent with its own private memory, blind to your other datasets. This is the isolation mode: a leaked or revoked plugin key affects only that plugin. |
 | `false` | **Principal only.** The sharing setting has no effect. | **Principal only.** Identical to the cell above. |
 
 Practical reading: leave both at their defaults for one memory across all of your plugins;
@@ -319,7 +389,7 @@ Two terminals can deliberately share a session by setting the same `COGNEE_SESSI
 
 ## Dataset
 
-All writes and recall are scoped to a single dataset. By default both the Claude Code and Codex plugins use `agent_sessions`, so memory is shared across both integrations automatically.
+All writes go to a single dataset, the active one. By default both the Claude Code and Codex plugins use `agent_sessions`, so memory is shared across both integrations automatically.
 
 Set a custom dataset at launch:
 
@@ -327,8 +397,11 @@ Set a custom dataset at launch:
 export COGNEE_PLUGIN_DATASET="my-project-memory"
 ```
 
-`COGNEE_PLUGIN_DATASET` seeds the dataset at launch. Recall searches only the active dataset (but see
-[Searching another dataset without switching](#searching-another-dataset-without-switching)).
+`COGNEE_PLUGIN_DATASET` seeds the dataset at launch, and saves go to the active dataset. It does
+not restrict recall: recall is auto (the server picks the dataset when it can) unless
+`COGNEE_PLUGIN_RECALL_MODE=pinned` or a choice made in the session says otherwise (see
+[Auto recall and restricting it to one dataset](#auto-recall-and-restricting-it-to-one-dataset)).
+`auto` is reserved: `COGNEE_PLUGIN_DATASET=auto` means the default dataset.
 Data added outside of Claude to the dataset (via SDK or the server for example) is visible in Claude via the Cognee plugin.
 
 ### Switching datasets mid-session
@@ -356,49 +429,152 @@ reports the outcome. See [Dataset picker and tools](#dataset-picker-and-tools).
 The choice lives in the launch record (`~/.cognee-plugin/claude-code/sessions/<host id>.json`),
 so it survives `--resume` and beats the shell's `COGNEE_PLUGIN_DATASET` (and a pinned
 `COGNEE_SESSION_ID`) for the rest of the launch. Retired sessions stay in the record's `touched`
-list and the session-end sync covers them again as a safety net. The script behind the skill is
-`scripts/switch-dataset.py` (`--list [--json]`, `<name> [--force] [--json]`,
-`--session-key <host id>` when several launches share a directory).
+list and the session-end sync covers them again as a safety net. A switch never waits for the
+session it leaves to sync: it starts that sync in the background (in cloud mode, a request the
+cloud worker submits in its own time) and moves on. The script behind the skill is
+`scripts/switch-dataset.py` (`--list [--json]`, `<name> [--json]`, `pin [--json]`,
+`auto [--json]`, `--session-key <host id>` when several launches share a directory). Every
+`--json` result carries `message`, one or two sentences for the user; the text output prints the
+same sentences.
 
-### Searching another dataset without switching
+### Auto recall and restricting it to one dataset
 
-Recall only ever reads the active dataset. On every prompt the server answers, the hook also
-appends a block to the injected context naming **every other dataset you can read** (with their
-UUIDs — nothing ranks them, so you choose; read-only ones included, since a search needs no write
-access) and the command to search one of them. Whether the recalled context actually answers you
-is a call only the model can make — graph retrieval returns its nearest matches from any populated
-dataset, relevant or not — so the block is worded for it to act on only when memory did not answer.
-If you are asking Claude to recall something and the active dataset did not have it, it offers those datasets as a picker; pick one and Claude runs a **one-off, graph-only search** on
-it and tells you which dataset the answer came from. Nothing else moves: the active dataset,
-the Cognee session and where writes go stay as they were — this is for looking something up
-elsewhere, not for working there (that is what the switch above is for). The block tells
-Claude not to switch datasets on its own. If you ask for a switch, it runs
-`/cognee-memory:cognee-switch-datasets`.
+Saves always go to the active dataset, but **recall is auto by default**: the graph recall on each
+prompt (and a `cognee-search` that names no dataset) sends no dataset, and the server picks the
+readable dataset(s) most likely to hold the answer (dataset routing). Routing needs a cognee 1.6.6
+server; an older one searches every readable dataset. Routing is best effort: when the server
+cannot narrow the query it searches every
+readable dataset instead. That happens with backend access control off, fewer than two readable
+datasets, nothing close enough to the query, or a vector database without routing support; a
+dataset that has not been through `improve` on 1.6.6 yet has no routing index and is always
+searched, and when the picked dataset returns nothing the server widens to the rest. Pin a dataset
+to keep recall on one.
 
-The same flow is available on demand through the `cognee-search` skill when an explicit search comes
-back empty, and through the `search` tool's `dataset_id` argument. Under the hood:
+Switching to a dataset **restricts recall to it**, `pin` restricts it to the active dataset, and
+`auto` lifts the restriction. `pin` and `auto` leave saves where they are and start no new
+session:
+
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/switch-dataset.py" <dataset>   # saves go there, recall restricted to it
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/switch-dataset.py" pin         # recall restricted to the active dataset
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/switch-dataset.py" auto        # let the server pick the dataset for recall again
+```
+
+`COGNEE_PLUGIN_RECALL_MODE` (exported or in `~/.cognee/.env`) sets the mode every session starts
+in: `auto` (the default) or `pinned` (recall restricted to the session's dataset, reason
+`configured_pin`). Any other value means `auto`. `COGNEE_PLUGIN_DATASET` only names the dataset:
+it no longer restricts recall, so set `COGNEE_PLUGIN_RECALL_MODE=pinned` to keep recall on a
+configured dataset. Session start says so once per machine and dataset, in the message you see,
+when a non-default `COGNEE_PLUGIN_DATASET` is configured, `COGNEE_PLUGIN_RECALL_MODE` was never
+set and the session has not pinned recall itself.
+
+The choice made in a session is stored in the launch record (`recall_pinned`) and wins over the
+configured mode for that session: `auto` gives auto recall even under `pinned`, and `pin` or a
+switch restricts recall even under `auto`. A session switched before this release stays
+restricted. `auto` is reserved: no dataset can be named so. `pin` names the action, so a dataset
+called `pin` is switched to by its id. A `COGNEE_PLUGIN_READ_DATASET_IDS`
+read set restricts recall too, and `auto` cannot lift it. These always keep their explicit dataset: session history and
+guidance (bound to the active dataset), the code lane (this repository's code dataset) and a
+`COGNEE_PLUGIN_READ_DATASET_IDS` read set. Shared agent memory's dataset ids are dropped with the
+dataset under auto recall and kept when it is restricted. When the server is unreachable,
+`cognee-search` falls back to the local `cognee-cli`, which sends no dataset under auto recall and
+the active dataset when recall is restricted.
+
+### Searching one dataset without switching
+
+A one-off, graph-only search of one named dataset leaves the active dataset, the Cognee session and
+the recall mode as they are:
 
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/list-datasets.py" --others   # the candidates
-"${CLAUDE_PLUGIN_ROOT}/scripts/cognee-search.sh" "<query>" 10 --graph --dataset-id <uuid>
+"${CLAUDE_PLUGIN_ROOT}/scripts/cognee-search.sh" "<query>" 10 --graph --dataset-id <uuid> --user-picked
 ```
+
+While recall is restricted (a picked or pinned dataset, or a read set), the wrapper searches
+another dataset only with `--user-picked`, which marks it as your choice: a dataset you named
+or picked when the agent asked. Without the flag it refuses and says how to ask. The `search`
+tool takes the same mark as `user_picked: true`. Under auto recall the flag is not needed.
 
 Every search reads the knowledge graph (or, with `--code`, a repository's code graph); the
 session cache is written, never searched. The session id is bound to the active dataset, so the
 wrapper drops it for any other dataset; the active dataset named by hand keeps it. Datasets are
-addressed by UUID because a name only resolves among the
-datasets your identity owns. The listing behind the hint is cached per plugin
-(`~/.cognee-plugin/claude-code/readable-datasets.json`) and refreshed at most every
-`COGNEE_DATASETS_CACHE_TTL` seconds (default `300`), inside what is left of the recall budget,
-so the prompt path never waits on it. A refresh that fails (timeout, unreachable) is not
-retried for `COGNEE_DATASETS_CACHE_RETRY` seconds (default `120`): the stale rows serve the
-hint meanwhile, so a loaded server costs one listing timeout per window, not one per prompt.
+addressed by UUID because a name only resolves among the datasets your identity owns.
 
-| Env var | Default | Effect |
-|---|---|---|
-| `COGNEE_RECALL_DATASET_HINT` | `on` | Set `off` to stop the prompt hook from naming the other datasets. On, the block is injected once per session (the first prompt the server answered) and again on any prompt memory answered with nothing. The explicit skill flow is unaffected. |
-| `COGNEE_DATASETS_CACHE_TTL` | `300` | Seconds the cached readable-datasets listing is served before one bounded refresh. |
-| `COGNEE_DATASETS_CACHE_RETRY` | `120` | Seconds after a failed refresh before the listing is fetched again; the stale rows are served meanwhile. |
+## Coding memory (opt-in)
+
+`COGNEE_CODING_MEMORY=true` (in the environment or `~/.cognee/.env`) switches the plugin to a
+mode built for the server's coding distillation (`DISTILLATION_MODE=coding`, cognee PR #6568).
+With the setting unset, nothing below applies.
+
+**Nothing happens while the agent works.** No trace per tool call, no recall per prompt,
+no file context on `Read`, no pre-compact anchor, no session-start steer or recap, no
+code-graph indexing and no `improve` every 150 entries. In cloud mode Cognee still turns Claude's
+native auto memory off, as outside coding mode; set `COGNEE_DISABLE_AUTO_MEMORY=false` to keep it.
+
+**Each request is sent once, at its end.** The `Stop` hook (`send-unit.py`) reads the
+transcript and queues:
+
+- every tool call not sent yet, as a `trace` entry: failed calls, reads and `ls` included,
+  with the same byte caps as per-call capture. Only `COGNEE_CAPTURE_TOOLS` and the plugin's own
+  commands are filtered out, and everything is redacted. Subagent calls come from the session's `subagents/` transcripts.
+- one `qa` entry: the request, the final message (at most 8,000 bytes) and the context
+  `{"cwd", "transcript_path", "date", "start_commit", "end_commit", "branch"}`.
+
+Each entry carries the time of its event (`time`; `prompt_time` on the QA entry), and the server
+pairs calls to requests by time. Calls are remembered by id, so when the agent stops twice for
+one request (a background task finished, a stop hook made it continue) the second `Stop` sends
+only the new calls, with a QA entry marked as a continuation. Entries go through the existing
+queue (the cloud spool in cloud mode, the replay buffer otherwise), so nothing is lost while the server is
+down. `improve` runs at session end (after the queue is drained) and once a day in long sessions
+(`COGNEE_IMPROVE_COOLDOWN`).
+
+**One memory block per session.** The first prompt of a session, and the first one after a
+compaction, gets a block of about 2,000 characters:
+
+```
+Project memory (Cognee), learned from 4 earlier sessions in the agent_sessions dataset. Check it before exploring: …
+Lessons:
+- All 212 unit tests pass; run them with `uv run pytest -q`. (session 2026-11-03, commit 1a2b3c4)
+- Edit on an unchanged string fails with "No changes to make" → use: rewrite the file with a script. (seen in 2 sessions) (session 2026-11-02, commit 9f8e7d6; app.py changed since)
+Recent commits (newest first):
+- 5d6e7f8 (2026-11-04): src/app.py, tests/test_app.py (+40/−12 lines)
+```
+
+It holds the newest `test-baseline`, the two newest pitfalls, then the lessons recalled for the
+request: 1,500 characters of whole lessons not counting their git tags (at most 1,800 with them), newest per state key,
+without duplicates. Each lesson
+is tagged with its session's date and commit and the files it names that changed or no longer
+exist since (read-only git; no tag for an unknown commit or outside git). Lessons are read from the
+dataset listing's metadata, so only this repository's lessons are used (`project_node_sets`), and
+their bodies are cached in `~/.cognee-plugin/claude-code/coding/lessons/`, filled in the background at
+session start. A session without lessons gets no block.
+
+**Server.** Coding mode needs a cognee server with PR #6568. On an older one (no event-time
+fields in `/openapi.json`), memory is off: nothing is captured or injected, and session start
+says so. Coding mode sets `COGNEE_PROJECT_NODE_SET=auto` (the repository root) when it is not
+already set: a plugin setting, applied in every hook, that tags the plugin's own writes on any
+server. When the plugin starts the local server it also sets `DISTILLATION_MODE=coding` and
+`AUTO_FEEDBACK=false`, each only when not already set; a local server shared with other plugins
+then runs the coding distillation for them too. These two are server settings, so they reach only
+a server the plugin starts: a local server that is already running keeps the mode it started with.
+When that mode differs from the session's (a coding session on a server started without coding
+mode, or the reverse), session start says so, with the server's pid and how to restart it; the
+plugin never restarts a shared server itself. The mode of a server the plugin did not start (a
+local one with no pidfile record, a remote URL or a `COGNEE_MANAGED_ENDPOINT`) is unknown, so a
+coding session is told to shut it down and restart the plugin, which then starts its own server in
+coding mode; for a remote URL or managed endpoint, remove that setting first, or the plugin
+reconnects to the same server. Cognee Cloud gives no such note. To keep a remote server, set
+`DISTILLATION_MODE=coding` there. The coding distillation deletes
+the lessons a newer one replaces, so the key needs `delete` on the dataset next to `write`. With
+plugin agents (shared memory), the plugin grants that `delete` to its own agent, only on the
+dataset it writes to; the shared role keeps read and write, so other agents get no delete. The
+grant stays when coding mode is turned off.
+`doctor` shows the server support, whether the running local server is in coding mode, and the
+permission while coding mode is on.
+
+**Failures.** Every step fails open: a slow, unreachable or keyless server costs the block or
+delays the send, never the session. Events are logged as `coding.*` (see `EVENTS.md`); state is in
+`~/.cognee-plugin/claude-code/coding/`.
 
 ## Hooks
 
@@ -408,7 +584,7 @@ hint meanwhile, so a loaded server costs one listing timeout per window, not one
 | `UserPromptSubmit` | dataset-scoped context lookup + async prompt staging |
 | `PreToolUse` (`Read`) | [file-scoped context](#file-context-on-read): code-graph facts about the file about to be read, injected as `additionalContext` |
 | `PostToolUse` | async trace write |
-| `Stop` | assistant answer write + credits refresh |
+| `Stop` | assistant answer write + credits refresh; in [coding memory](#coding-memory-opt-in), `send-unit.py` sends the request instead |
 | `PreCompact` | memory anchor build before compaction |
 | `SessionEnd` | trigger detached final sync worker |
 
@@ -426,9 +602,25 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/_session_stats.py" --session <host-sessio
 
 Per-session counters live at `sessions/<host-session-id>/stats.json` under the
 plugin state directory. They count recalls, turns with hits, injected and deduped
-entries, characters, accepted saves, completed improves, and delivered digest items.
+entries, entries cut to fit the budget (`entries_over_budget`), evidence the server
+returned unavailable (`entries_unavailable`), characters, accepted saves, completed
+improves, and delivered digest items.
 “Digest items used” means supplied to context, not proven use in an answer. No prompt
-or memory text is stored in this file. A session-start notice summarizes the last
+or memory text is stored in this file.
+
+Every prompt that reaches recall also appends one **recall receipt** to
+`sessions/<host-session-id>/recall-receipts.jsonl` (created 0600). A receipt holds a
+`receipt_id`, the time, a hash of the prompt (never the prompt), the Cognee session id,
+the server's origin (scheme, host, port and path; no credentials or query), each
+scope's outcome (`ok`, `timeout`, `error`, or `skipped_outage` / `skipped_breaker` /
+`skipped_budget` when recall never reached the server), and one item per candidate
+entry: its text hash, source, section, size in characters, rank, priority, evidence
+`reference` when the server returned one, and the recorded `reason` — `injected`,
+`already_in_context` (deduplicated against an earlier prompt), `over_budget`, or the
+server's status for unavailable evidence. Receipts never contain recalled text. The
+same `receipt_id` is on that prompt's `recall-audit.log` line and `context_lookup_*`
+event. The file is not size-capped; the state sweep removes the session folder after
+a week idle. `cognee-evidence.py explain` prints the newest receipt. A session-start notice summarizes the last
 completed session for the same dataset/server. The status line shows cumulative
 items injected during this session.
 
@@ -469,29 +661,30 @@ See [Claude Code's auto-memory settings](https://code.claude.com/docs/en/memory#
 When an answer uses recalled memory, the agent says so in one line at the end:
 
 ```
-> 🧠 Cognee memory [m2]: on Oct 3 (Codex session) you chose the server over the CLI.
+> Cognee memory: Maya's orders and support chat, from the live_context_support_agent_demo dataset
 ```
+
+Claude Code draws that line under the answer with the Cognee mark in place of the label.
 
 How it works:
 
-- The recall hook tags every injected item with `m1`, `m2`… and where it came from: an
-  evidence item, a Claude Code or Codex session, a dated session learning, a document,
-  graph entities or facts, code-graph facts, or agent guidance. Tags are numbered across
-  the session, and a memory recalled again keeps its tag: an evidence item by its
-  citation, an earlier turn or trace by its server id, anything else by its text. So a
-  tag names one memory for the whole session. Tags are assigned before the 9,000-char
-  budget and the injection ledger trim the context; only the ones that survive count as
-  this prompt's.
+- The recall hook marks every injected graph item with the dataset it came from:
+  `[dataset live_context_support_agent_demo]`. With recall set to auto the server
+  picks the dataset, and this mark is the only place the answer can learn which one.
+  An item from a server that names no dataset, and every other item, says where it
+  came from instead, e.g. `[agent trace, …]` or `[code graph]`.
 - On turns where memory was injected, an instruction above it says how many memories
   Cognee found for this prompt and asks the agent to add the credit line only when the
   answer used a tagged item, and never for what it knows from CLAUDE.md, MEMORY.md, the
-  code, or the conversation. The first credit in a session also says in a few words how
-  it connects to the earlier work.
-- The Stop hook reads only the credit line (`arr[m1]` in code is not a citation),
-  compares its tags with the session's and logs a `memory_credit` event to `hook.log`:
-  cited, valid, invented, `earlier` (valid but not injected on this turn) and `available`
-  (how many this turn injected). Nothing is sent anywhere.
-- The tags, the credit state and the final-sync stored count live in the session's
+  code, or the conversation. The count is the items that survive the 9,000-char budget
+  and the injection ledger; when none does, there is no instruction. The first credit
+  in a session also says in a few words how it connects to the earlier work.
+- The recall hook records the turn it injected memory on (`injected_turn` in the
+  session's `credit.json`). The Stop hook reads only the answer's last line and logs a
+  `memory_credit` event to `hook.log`: `injected` (this turn injected memory) and
+  `credited` (the answer ends with the credit line). Only a credit on an injected turn
+  is counted. It cannot tell which items the answer used. Nothing is sent anywhere.
+- The credit state and the final-sync stored count live in the session's
   folder, `~/.cognee-plugin/claude-code/sessions/<session>/`, which the state sweep
   removes after a week idle.
 
@@ -526,6 +719,7 @@ A **failed** attempt arms the same window as a **backoff**: if the submit timed 
 |---|---|---|
 | `COGNEE_IDLE_POLL` | `10` | Poll interval in seconds |
 | `COGNEE_IMPROVE_COOLDOWN` | `86400` (24 h) | Minimum seconds between auto improves of one session; persisted per session |
+| `COGNEE_CODING_MEMORY` | unset (off) | `true` switches to [coding memory](#coding-memory-opt-in): capture once per request, one lesson block per session |
 | `COGNEE_AUTO_IMPROVE_EVERY` | `150` | Stored tool calls/stops between automatic improves (`0` disables) |
 | `COGNEE_IMPROVE_SUBMIT_TIMEOUT` | `420` | Read timeout for the improve POST (agent-context extraction and distillation run inside the request) |
 
@@ -545,6 +739,7 @@ command, such as `/cognee-memory:cognee-search <query>`.
 | `cognee-handoff` | "write a handoff", "I'm done for today, save progress" |
 | `cognee-forget` | "forget what we talked about tennis", "I pasted a secret, wipe it" |
 | `cognee-switch-datasets` | "switch to research", "use project-alpha from now on" |
+| `cognee-keys` | "list the Cognee keys", "revoke an old machine's key", "the agent is full of keys" |
 | `cognee-code` | "index this repo", "what calls or uses process_payment?" |
 | `cognee-architecture` | "explain the architecture of this repo", "where are the hotspots?" |
 | `cognee-standup` | "prep my standup", "what did I work on yesterday?" |
@@ -633,14 +828,50 @@ imports, endpoints, dependencies) via cognee's enola-backed pipeline. Indexing m
 **no LLM or embedding calls** — it is fast and costs no tokens. Requires a cognee
 server >= 1.5.3.
 
-Opening the agent inside a git repository indexes it automatically at session start
-(background, never blocking the first prompt), and re-indexes it after any turn that
-changed the working tree. Index one explicitly — a different repo, a git URL, or one
-automation declined — with:
+**You decide whether a repository is indexed.** When a session opens inside a git
+repository that holds code and is not indexed yet, Claude asks once, with your first
+message: index it, not now, or never for this repository. Nothing is submitted without
+a yes. "Not now" asks again in a later session; "never" is remembered for that
+repository and is not asked again. This holds on a local server and on Cognee Cloud;
+the question says what each one does with the code:
+
+- **Local server**: it reads the folder in place. The code stays on the machine, and
+  the graph is re-indexed after any turn that changed the working tree.
+- **Cognee Cloud, or any remote server**: it cannot read your disk, so it is sent the
+  repository's git remote as an `https` URL and clones it itself. No file is uploaded
+  and no credential from your git config is sent (`git@github.com:org/repo.git`
+  becomes `https://github.com/org/repo`; a token in the remote URL is dropped). The
+  server must be able to clone that URL without credentials, so a private repository
+  fails, and a checkout with no remote is not offered. The graph is the default
+  branch as last pushed, and it is re-indexed at the first session start after a push.
+  Which branch that is comes from the checkout: `origin/HEAD`, which a full `git clone`
+  writes; without it, the remote's only branch (in a checkout that fetches all of them),
+  `main` or `master`. A checkout that cannot tell, such as a single-branch clone of
+  another branch, is not re-indexed, and says so in the index result and the log
+  (`code.reingest_skipped`, `no_default_branch`) until the default branch is fetched
+  and `git remote set-head origin --auto` is run in it.
+
+Index one yourself — this repository, a different one, a git URL, or one you answered
+"never" for — with:
 
 ```bash
-"${CLAUDE_PLUGIN_ROOT}/scripts/cognee-index-repo.sh" <repo-path-or-git-url> [--dataset <name>] [--index-vectors] [--wait <seconds>]
+"${CLAUDE_PLUGIN_ROOT}/scripts/cognee-index-repo.sh" <repo-path-or-git-url> [--server <url>] [--dataset <name>] [--index-vectors] [--wait <seconds>]
 ```
+
+Given a path while the server is remote, the command indexes the repository that path
+is a checkout of, by its git remote. `--server` picks the server instead of
+`COGNEE_BASE_URL`; the session-start question passes the server it named, so a yes
+indexes there, and `--expect-server local|remote` with it, so the command stops
+rather than clone a repository the question said would be read in place (or the
+other way round). The command reads `~/.cognee/.env` as the hooks do. `cognee-index-repo.sh <repo-path> --decline` records a "never" without
+indexing; the answers are kept per kind of server, so declining Cognee Cloud leaves a
+local server free to ask.
+
+A graph belongs to the server that built it. Switching to another server (another
+Cognee tenant, Cloud after a local index, another local port) makes the repository
+count as not indexed there: the session asks again, and nothing is submitted to that
+server until it gets its own yes. Each server's graph is kept and refreshed on its
+own.
 
 Query it with `cognee-search.sh ... --code` (see the `cognee-code` skill for the
 operations: `query_facts`, `explore`, `traverse`, `find_path`, `impact_analysis`,
@@ -670,7 +901,7 @@ are using, because the output looks identical either way.
 | Server | Indexed from | Graph reflects | Updated by |
 |---|---|---|---|
 | **Local** (default) | The repository path on this machine | Your working tree, **including uncommitted and untracked changes** | Every turn that changes a file |
-| **Cloud / remote** | A git URL the server clones | The **last pushed commit** on the cloned branch | Pushing, then re-indexing |
+| **Cloud / remote** | A git URL the server clones (for a checkout: its git remote) | The **last pushed commit** on the default branch | Pushing; a checkout is re-indexed at the next session start, a bare URL when you index it again |
 
 A remote server cannot read your disk. It only ever sees code you have pushed, so a
 local edit — however recent — is invisible to it until it lands on the remote. The
@@ -686,10 +917,21 @@ knows.
 
 | Env var | Default | Effect |
 |---|---|---|
-| `COGNEE_CODE_AUTOINDEX` | `auto` | `auto`: auto-index new repositories only when the server is local (code never leaves the machine) · `always`: also auto-index against a remote server · `off`: never auto-index new repositories (explicitly indexed ones still refresh) |
+| `COGNEE_CODE_AUTOINDEX` | `ask` | `ask`: ask before indexing a new repository, on a local or a remote server · `always`: index new repositories without asking, on a local or a remote server (not one answered "never") · `off`: never ask and never index new repositories (indexed ones still refresh) |
+| `COGNEE_CODE_SERVER_SHARES_FILES` | unset | `true`: the Cognee server is not on `localhost` but mounts this machine's files at the same paths (a container, a LAN host), so a repository is indexed by its path, as on a local server, instead of being cloned from its git remote. Without it, any server that is not on `localhost` is treated as unable to read this disk |
 
-Automatic indexing skips directories that are not git repositories, hold no source
-files, or exceed 3000 source files. Explicit indexing has no size cap.
+No question is asked for a directory that is not a git repository or holds no source
+files, or in a run with nobody to answer it: print mode (`claude -p`), the Agent SDK,
+the GitHub Action and scheduled triggers (`code.index_offer_skipped` in the log). There
+is no size cap: a repository you said yes to, one `always` indexes, and one you index
+yourself are indexed whatever their size (the question states the file count, or "more
+than 10000").
+
+A repository counts as indexed once the server has built its graph, not when it takes
+the request. An index whose run fails (a repository the server cannot clone, say) is
+not recorded: the question comes again in a later session, and `always` retries it
+after a backoff. Whether a run the command did not wait for succeeded is checked at the
+next session start; a refresh that failed is submitted again.
 
 ### File context on Read
 
@@ -973,7 +1215,7 @@ terminal A (key exported)  →  ● cognee: agent_sessions · local
 terminal B (no key)        →  ✕ (incorrect_llm_api_key) cognee: agent_sessions · local
 ```
 
-Each writer keeps two records: the machine-wide marker (`server-ready.json`, `llm-state.json`) which stays **coordination** state — it gates recall and is shared with the Codex plugin, since both talk to one server — and a per-session copy under `conn-state/<session_key>.json`, `llm-state/<session_key>.json`, and `recall/<session_key>.json`, which is the **display** state the bar reads. Without the split, a single file meant the last writer decided what every other bar showed: a keyless launch's `not_set` reddening a healthy session, or a healthy one's `ok` hiding a genuinely missing key.
+Each writer keeps two records: the machine-wide marker (`server-ready.json`, `llm-state.json`) which stays **coordination** state — it gates recall in local mode and is shared with the Codex plugin, since both talk to one server — and a per-session copy under `conn-state/<session_key>.json`, `llm-state/<session_key>.json`, and `recall/<session_key>.json`, which is the **display** state the bar reads; in Cloud mode the hooks read this per-session record too, and the shared marker only when the session has none or it holds a newer outage of the same server. Without the split, a single file meant the last writer decided what every other bar showed: a keyless launch's `not_set` reddening a healthy session, or a healthy one's `ok` hiding a genuinely missing key.
 
 Resolution, in order: this session's own record wins; **except** that a fresher **server-wide** failure in the shared marker takes precedence — `unreachable` or `server_error`, because the server really is shared and a just-observed outage applies to everyone. `incorrect_cognee_api_key` is deliberately **not** propagated: it describes the credential the other session used, not the server, so a keyless cloud terminal starting up can't red a healthy local one. Nor does a fresher shared `ready` clear your own failure — their working key says nothing about yours. With no record of your own, the shared marker is used only when it is unattributed (an older writer, or a write made before the session key was known); a record belonging to another session is ignored and no glyph is drawn, exactly as during warm-up.
 
@@ -993,8 +1235,16 @@ Use `COGNEE_SESSION_ID` to pin a session and `COGNEE_PLUGIN_DATASET` to seed the
 The renderer behind the row, `scripts/cognee_statusline_render.py`, is also a
 complete Claude Code `statusLine` command, through `scripts/cognee-statusline.sh`.
 Session start writes it into your settings in a session where the hooks module
-does not draw the row, and leaves settings alone where it does. You can also add
-it yourself, for instance if you prefer the line below the prompt:
+does not draw the row, and removes it again in a session where the module does:
+Claude Code keeps a status-line row reserved under the prompt for as long as the
+entry exists, even when the command prints nothing, so an entry left over from
+before the module would show as a blank row. Only the plugin's own entry is ever
+written or removed; one you set yourself is left alone either way. The last
+session to start decides: a terminal that cannot load the module (an older
+Claude Code, `--safe-mode`) installs the line again, and the next session with
+the module removes it. `COGNEE_STATUSLINE=0` stops the plugin touching the entry
+at all. You can also add it yourself, for instance if you prefer the line below
+the prompt:
 
 ```json
 "statusLine": {
@@ -1046,10 +1296,24 @@ out: the dataset, mode, credits,
 connection reason and update nudge are the renderer's, so the row and a
 [line below the prompt](#a-line-below-the-prompt) cannot drift. While an
 operation runs a braille spinner leads the row; a failure leads it with the red
-`✕ (<reason>)`, and unknown health with a dim `?`, as on the text line. The module
+`✕ (<reason>)`, and unknown health with a dim `○`, as on the text line. The module
 marks its session (`~/.cognee-plugin/claude-code/band/<session>.json`) and the
 renderer, run as a settings-file status line, prints nothing for a marked session,
 so the row is never shown twice.
+
+The row is laid out in segments that are never split: in a terminal too narrow
+for all of them, the least useful go first (a healthy credit balance, then what
+memory did last), and what must stay (the
+badge, the dataset, the mode, an exhausted balance, an update notice) wraps
+onto a second line as whole segments rather than breaking a word in two. The
+dataset name is a picker whenever the server listed any writable datasets;
+the listing waits for the SessionStart hook (which writes the launch record it
+reads) and is retried a few times while a server is still starting, so a slow
+start means a late picker, not a missing one. A server that session start hands
+to its bootstrap worker shows `setting up memory · starting memory server…`
+for as long as the boot runs, and `memory ready` once the session is
+registered; the row never says `memory unavailable` while the connection
+marker says the server is up.
 
 Credits read as on the text line, green, red once exhausted or a request was
 refused; where the text line prints `top up: <url>`, the row draws **top up** as a
@@ -1063,17 +1327,20 @@ credits segment altogether.
 The dataset name in the row is a **picker**: it lists the datasets you can write to
 (one `switch-dataset.py --list` when the band is first drawn, not awaited, and again
 after each switch), and choosing another one switches the session there at once,
-with no model turn, the way `/cognee-dataset <name>` does. Its last entry, `+ new
+with no model turn, the way `/cognee-dataset <name>` does. Its first entry, `auto
+(best-matching dataset)`, puts recall back on auto and leaves saves where they are
+(`switch-dataset.py auto`). Picking a dataset, the active one included, restricts
+recall to it (the active one as `switch-dataset.py pin`, with no new session). While recall is auto the name reads `auto (<active dataset>)`. Its last entry, `+ new
 dataset…`, turns the picker into a text field: Enter with a name switches to that
 dataset, creating it (the same rules as a typed switch: no spaces or dots), and
 Enter on nothing or the `✕` brings the picker back. The row says `switching
 dataset…` while it runs and a toast reports the outcome, errors included. Until the
 listing lands, or when it fails (no launch record, server down), the name is plain
-text. In a terminal the picker stays closed until asked for, since a focused
-picker shows its list: the dataset name is a button (`agent_sessions ▾`); press
-it, or `/cognee-dataset` alone, to open the list, then `ctrl+x tab` or a click
-reaches it, arrows move, Enter picks and the list closes again. Escape returns
-to the prompt.
+text. In a terminal the picker shows the selected name (`agent_sessions`, or
+`auto (agent_sessions)` while recall is auto) and lights under the pointer; a
+click or `ctrl+x tab` gives it the focus, which opens its list and lists the
+datasets afresh. Arrows move, Enter picks; a click on an entry only moves the
+focus. Escape returns to the prompt and the picker shows the name again.
 
 The module also adds, on both surfaces:
 
@@ -1082,7 +1349,7 @@ The module also adds, on both surfaces:
   in the background (saving, learning from the session, indexing, session sync), because the
   recall and compaction hooks already show their own status message there.
 
-The credit inside an answer that used memory (`🧠 Cognee memory [m2]: …`) is the
+The credit inside an answer that used memory (`> Cognee memory: …`) is the
 agent's own, asked for by the recall hook; see [Credit in the answer](#credit-in-the-answer).
 The module only redraws that line: the wave mark on the desktop, the display
 logotype in a terminal (see [Dataset picker and tools](#dataset-picker-and-tools)).
@@ -1102,7 +1369,7 @@ reason the row can show:
 | `server_error` | the server answers 5xx; restart locally, retry on cloud |
 | `not_responding` | the server is busy; wait, or raise `COGNEE_READY_PROBE_TIMEOUT` |
 
-Every dialog has a **run doctor** button that runs `cognee-doctor.sh` (read-only)
+Every dialog has a **run doctor** button that runs `scripts/doctor.py` (read-only)
 and shows its report in the dialog. Where one value is the fix (a key, a URL) the
 dialog has a field for it: Enter appends `NAME="value"` to `~/.cognee/.env`,
 where the last value of a key wins, with no shell history involved; a new session
@@ -1154,15 +1421,21 @@ Claude. All of it runs the scripts in this folder, with the same server traffic 
 the skills.
 
 **The dataset picker.** The dataset name in the status row above the prompt is a
-picker of the datasets you can write to, the current one selected, with `+ new
-dataset…` last for a name that does not exist yet. Picking another
-runs `switch-dataset.py <name>` at once, with no model turn: the session it leaves
-is synced first, a new Cognee session starts on the chosen dataset, and the row
-follows. `switching dataset…` shows while it runs; a toast reports `switched to
-demo`, `already on demo`, or the script's error (`✕ Selected dataset is not
-writable`). The list is read once when the row is first drawn and again after each
-switch; nothing polls. `/cognee-dataset <name>` does the same from the prompt on
-every surface, and `/cognee-dataset` alone prints the list.
+picker of the datasets you can write to, with `auto (best-matching dataset)` first
+and `+ new dataset…` last for a name that does not exist yet. While recall is auto
+the row reads `auto (<active dataset>)` and the auto entry is selected. Picking
+another dataset runs `switch-dataset.py <name>` at once, with no model turn: the
+session it leaves is synced first, a new Cognee session starts on the chosen
+dataset, recall is restricted to it, and the row follows. Picking the active
+dataset runs `switch-dataset.py pin`: it only restricts recall to it; picking `auto` lifts that
+(`switch-dataset.py auto`), with no new session either way. `switching dataset…` shows while it
+runs; a toast reports the outcome in the script's own words (its `message`, the same sentences
+`switch-dataset.py` prints), for example `Recall is now pinned to 'agent_sessions', the active
+dataset; saves go there too.`, or the script's error (`✕ Selected dataset is not writable`).
+
+The list is read once when the row is first drawn, again after each switch
+and, in a terminal, each time a click gives the picker the focus; nothing polls. `/cognee-dataset <name>` (or `/cognee-dataset pin`, `/cognee-dataset auto`) does the same from the prompt
+on every surface, and `/cognee-dataset` alone prints the list and the script's sentence about the recall mode.
 
 **Two tools Claude calls directly.** At session start the module registers
 `mcp__cognee-memory__search` and `mcp__cognee-memory__remember`. Both sit behind
@@ -1174,12 +1447,12 @@ does not load mods and for the judgement the skill text carries.
 
 | Tool | Arguments | Runs | Returns |
 |---|---|---|---|
-| `search` | `query` (required), `top_k` (1–50, default 10), `scope` (`graph` default, or `code` for the indexed repository), `dataset_id` (read another readable dataset by UUID; the session stays on the active one) | `cognee-search.sh "<query>" <top_k> --graph\|--code [--dataset-id <id>]`, its output trimmed by `recall-trim.py` the way the prompt hook trims a graph hit | `N results from the active dataset.` then each hit as `### n. <source>` and its text. An empty list from a reachable server is `No memories matched.`; an unreachable server is an error result, never an empty answer. |
-| `remember` | `content` (the text, up to 16,000 characters) or `file` (a path, stored under its real name so code rides the code path, up to 64,000 bytes), `category` (`user` default, `project`, `agent`) mapped to the node set the skill documents. Past either cap, or past the session's allowance of 5 calls and 64,000 bytes in all, the call is refused with a pointer to the `cognee-remember` skill, which has neither: each call runs a cognify on your key. The description tells Claude to store only what you asked to remember, never its own working notes | `cognee-remember.sh "<content>" --node-set <set>` or `--file <path> --node-set <set>` | One line: stored and already in the graph, stored and still being built, or an error (the server unreachable, the write rejected, the cognify failed). |
+| `search` | `query` (required), `top_k` (1–50, default 10), `scope` (`graph` default, or `code` for the indexed repository), `dataset_id` (read another readable dataset by UUID; the session stays on the active one), `user_picked` (the person chose that dataset; required for another dataset while recall is restricted) | `cognee_search.py "<query>" <top_k> --graph\|--code [--dataset-id <id> [--user-picked]]`, its output trimmed by `recall-trim.py` the way the prompt hook trims a graph hit | `N results from memory.` (`from the active dataset.` once recall is restricted to it) then each hit as `### n. <source>` and its text. An empty list from a reachable server is `No memories matched.`; an unreachable server is an error result, never an empty answer. |
+| `remember` | `content` (the text, up to 16,000 characters) or `file` (a path, stored under its real name so code rides the code path, up to 64,000 bytes), `category` (`user` default, `project`, `agent`) mapped to the node set the skill documents. Past either cap, or past the session's allowance of 5 calls and 64,000 bytes in all, the call is refused with a pointer to the `cognee-remember` skill, which has neither: each call runs a cognify on your key. The description tells Claude to store only what you asked to remember, never its own working notes | `cognee_remember.py "<content>" --node-set <set>` or `--file <path> --node-set <set>` | One line: stored and already in the graph, stored and still being built, or an error (the server unreachable, the write rejected, the cognify failed). |
 
 The credit line the model writes under an answer that used memory
-(`> 🧠 Cognee memory [m4, m5]: …`) is drawn as the mark and the note alone, the
-label and the tags left to the stored line: the engine still draws the reply,
+(`> Cognee memory: …`) is drawn as the mark and the note alone, the
+label left to the stored line: the engine still draws the reply,
 with the line taken off its text, and the mod draws the row under it. The mark
 is the wave on the desktop; a terminal draws no vector image, so there it is
 the display logotype from the brand resources, which is built on a grid of
@@ -1230,7 +1503,9 @@ where a boot that failed before the server could open its own log explains itsel
 
 At every SessionStart the plugin also sweeps its own state directory: per-session
 files whose session is over (status markers, bridge caches and pending buffers
-untouched for a week; launch records a week after their host process died, or
+untouched for a week, except that while a server refuses a key on this machine a
+bridge cache holding unsent writes is kept for up to 30 days; launch records a week
+after their host process died, or
 after 30 days), improve-state files untouched for a week, and files and
 directories older versions left behind (such as `improve-locks/`). It
 never touches another plugin's subdirectory. One `state_sweep` line in
@@ -1327,7 +1602,7 @@ skips local-path (dev) installs. Turn it off with `COGNEE_UPDATE_CHECK=false`.
 - If a mode seems stuck, check for a forgotten `COGNEE_BACKEND` / `COGNEE_CLAUDE_BACKEND` export in the shell or in `~/.cognee/.env` — the plugin-specific name silently beats the shared one.
 
 **Recall returns empty but data was ingested**
-- Recall is scoped to the active dataset (the one in the status line — `COGNEE_PLUGIN_DATASET` / `agent_sessions` at launch, or whatever you switched to).
+- Recall is auto (the server picks the best-matching dataset, or searches every readable one when it cannot narrow; routing needs a cognee 1.6.6 server, and an older one always searches every readable dataset) unless you restricted it to one by picking or pinning a dataset or by setting `COGNEE_PLUGIN_RECALL_MODE=pinned`; then it reads only that one (the one in the status line). `switch-dataset.py auto` lifts the restriction.
 - Data written via the Python SDK or `client.py` goes to `default_dataset` by default, if dataset not otherwise specified.
 - To verify, call the recall API directly without a dataset filter: `curl -X POST "$COGNEE_BASE_URL/api/v1/recall" -d '{"query":"..."}'`
 
@@ -1404,7 +1679,8 @@ Keys are letters, digits, and underscores. Values are taken literally — no `$V
 
 | Key | Env var(s) | Default | Notes |
 |---|---|---|---|
-| `dataset` | `COGNEE_PLUGIN_DATASET` | `agent_sessions` | Dataset for writes and recall at launch; `/cognee-memory:cognee-switch-datasets` changes it mid-session (config value is informational-only) |
+| `dataset` | `COGNEE_PLUGIN_DATASET` | `agent_sessions` | Dataset for writes at launch. It does not restrict recall (see `COGNEE_PLUGIN_RECALL_MODE`). `auto` is reserved: the default dataset. `/cognee-memory:cognee-switch-datasets` changes it mid-session (config value is informational-only) |
+| — | `COGNEE_PLUGIN_RECALL_MODE` | `auto` | The recall mode a session starts in: `auto` (the server picks the dataset) or `pinned` (recall restricted to the session's dataset). Any other value is `auto`. `switch-dataset.py pin` / `auto` or a switch overrides it for the session |
 | `session_id` | `COGNEE_SESSION_ID` | auto-generated per launch | Override to resume a named session |
 | `session_strategy` | `COGNEE_SESSION_STRATEGY` | `per-directory` | `per-directory`, `git-branch`, `static` |
 | `session_prefix` | `COGNEE_SESSION_PREFIX` | `cc` | Prefix for auto-generated session IDs |
@@ -1421,6 +1697,7 @@ Keys are letters, digits, and underscores. Values are taken literally — no `$V
 | improve submit timeout | `COGNEE_IMPROVE_SUBMIT_TIMEOUT` | `420` | Read timeout for the improve POST |
 | automatic recall | `COGNEE_AUTO_RECALL` | `false` | `false`: nothing is injected per prompt; the model reads memory with the `cognee-search` skill when an answer may depend on an earlier session, so a turn that needs no memory costs no tokens and no wait. `true`: the `UserPromptSubmit` hook looks memory up and injects it on every prompt (the settings below apply to it). |
 | recall minimum prompt length | `COGNEE_RECALL_MIN_PROMPT_CHARS` | `5` | Prompts shorter than this (surrounding whitespace not counted) skip the per-prompt recall. Values below `5` or non-numeric fall back to `5`. Capture is unaffected. |
+| recall answer | `COGNEE_RECALL_ANSWER` | `false` | `true` makes the per-prompt graph recall ask the server for its answer with sources (`only_context=false`, `include_references=true`) instead of the retrieved context. For a server whose retrieved context is far larger than the injection limit, so the agent would otherwise see a fragment of it. Every prompt that reaches recall then costs one server-side completion and waits for it: raise `COGNEE_RECALL_BUDGET` to cover the answer time and `COGNEE_RECALL_MIN_PROMPT_CHARS` to skip short prompts. An answer over the injection limit loses its last lines first. The guidance request, `cognee-search` and the other recalls are unchanged. |
 
 ### Per-operation timeouts
 
@@ -1477,7 +1754,7 @@ win over the shared file. Changes apply when a new hook process starts.
 | `COGNEE_CAPTURE_DENY_PATHS` | sensitive file patterns | Comma-separated patterns or a JSON array extending the built-in `.env`, credential and private-key exclusions. |
 | `COGNEE_DISTILL` | `true` | At idle and session end, keep only distilled memories (decisions, preferences, rules, facts, feature requests, bug fixes), each filed under a node set. `false` bridges the whole session with improve instead. |
 | `COGNEE_DISTILL_MODEL` | `sonnet` | `claude --model` value for the distill calls: an alias (`haiku`, `sonnet`, `opus`) or a full model id. A value that cannot be a model name falls back to `sonnet`. |
-| `COGNEE_CAPTURE_REDACT` | `true` | Redacts common credentials, authorization values, database URLs and private-key blocks before truncation, persistence or upload. |
+| `COGNEE_CAPTURE_REDACT` | `true` | Redacts common credentials, authorization values, database URLs and private-key blocks before truncation, persistence or upload. `false` turns these patterns off; `<private>` spans are removed regardless. |
 | `COGNEE_CAPTURE_REDACT_PATTERNS` | empty | JSON array of additional regular expressions. Invalid expressions prevent the affected content from being captured. |
 
 `Tool(prefix:*)` borrows Claude Code's permission spelling: `Bash(git:*)` matches a
@@ -1495,6 +1772,28 @@ existing memory or retained buffers; use the forget workflow to remove stored da
 Sensitive-path exclusions inspect structured tool path arguments, not arbitrary
 shell command syntax.
 
+#### Private spans
+
+Wrap anything you don't want remembered in `<private>…</private>`, in a prompt or in
+text you ask Claude to remember:
+
+```
+Deploy with the staging key <private>the value is in 1Password under "staging"</private>.
+```
+
+The span is replaced with `[private]` before the text is written to a plugin file or
+log, sent as a recall or search query, or stored, and the text around it is kept.
+This applies to automatic capture and to explicit remember (`/cognee-remember`,
+`/cognee-handoff`) alike, and neither `COGNEE_CAPTURE` nor `COGNEE_CAPTURE_REDACT`
+turns it off. Spans don't nest: each `<private>` ends at the next `</private>`, so an
+opener inside a span is hidden with it, and text between two spans is kept. A span may
+cross lines and its tags may carry attributes (`<private reason="x">`). An opener with no
+closing tag is left as plain text, so close every span you open. The secret patterns
+above then run on what is left.
+
+Two limits: Claude itself still sees the span in the live turn, and a `--file` upload
+(`cognee-remember.sh --file`) is sent byte for byte.
+
 ### HTTP backend compatibility
 
 The memory data plane uses `/health` for reachability. A 404 from optional agent
@@ -1511,7 +1810,15 @@ name plus a hash of the canonical path; a fixed value provides an explicit tag.
 The setting is pinned for the session, including buffered writes and detached
 improve workers. The backend must expose `node_set` on typed QA/trace entries and
 preserve it through improve. Older backends leave capture queued with an explicit
-`project_memory_prepared` error instead of silently losing the tags.
+`project_memory_prepared` error instead of silently losing the tags. When the check
+gets no answer (a timeout, a connection error, a reply that is not JSON, HTTP 408,
+429 or 5xx), capture stays queued and the next hook that writes, drains or
+recalls checks again after 30 s, 2 min, then every 10 min; nothing is sent
+untagged, and session start says once that the session's memory is queued. Any
+other HTTP status on the check (a server that hides `/openapi.json`, say) is an
+answer: capture stays queued with an explicit `project_memory_prepared` error.
+The check only ever runs after session setup has: a hook never runs it first,
+so a session is never bound to a key or dataset that is not final yet.
 
 When a session names a project, **graph recall is scoped to it**: every prompt's
 graph lookup sends `node_name=[<project>, <shared sets>]` (OR-joined), so other
@@ -1578,8 +1885,10 @@ latency measurements remain in the scorecard.
 `report --ascii` uses #/- score bars; `--format markdown` fences the bars.
 Delivery segments classify each recall once (zero hit, fully in transcript,
 fully repeated, then new graph/session context). Missing evidence is explicitly
-unmeasured. Historical clipped text gives a lower-bound novelty estimate;
-receipt hashes refer only to the last recorded turn within the selected window.
+unmeasured. Historical clipped text gives a lower-bound novelty estimate.
+Each session also gets a `receipts:` line counted from the recall receipts recorded
+inside the window: injected, already in context, over budget and unavailable entries,
+plus scope failures such as `graph timed out on 1 of 3 recalls`.
 Delivery does not prove that memory changed an answer. Failed gates and low-n
 metrics are never hidden or converted to a positive grade.
 The internal team-skills `cognee-eval` is retained only for legacy Notion export.

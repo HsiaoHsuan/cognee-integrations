@@ -258,7 +258,13 @@ def test_older_server_without_permissions_api_stays_on_the_principal(
     _uid, api_key, _n, ok = run({})
     assert ok and not api_key.startswith("agentkey-")
     mock_server.assert_called("POST", f"/api/v1/integrations/plugins/{suite.name}/provision")
-    mock_server.assert_called("DELETE", f"/api/v1/integrations/plugins/{suite.name}")
+    # Only the fresh key is revoked, by id — never the plugin as a whole.
+    mock_server.assert_not_called("DELETE", f"/api/v1/integrations/plugins/{suite.name}")
+    assert any(
+        c["method"] == "DELETE"
+        and c["path"].startswith(f"/api/v1/integrations/plugins/{suite.name}/keys/")
+        for c in mock_server.calls
+    )
     assert pc.load_shared_memory_marker(mock_server.url).get("reason") == "unsupported"
     assert pc.resolve_active_dataset_ids("host-shared-1") == ("", [])
     assert pc.load_cached_agent_key(mock_server.url) == ""
@@ -330,6 +336,110 @@ def test_refresh_picks_up_a_sibling_dataset_without_restart(pc, bootstrap, mock_
     assert write_id != sibling_copy["id"]  # canonical stays the parent's copy
     assert sibling_copy["id"] in read_ids
     assert {"read", "write"} <= ident.acl[sibling_copy["id"]][role["id"]]
+
+
+def test_dataset_picked_by_id_resolves_that_dataset_not_one_named_after_it(
+    pc, bootstrap, mock_server
+):
+    """The switch addresses a parent-owned dataset by its id. Resolved as a
+    name, that id found (or created) a dataset NAMED after it — the switch
+    pinned the session to an empty impostor while reporting the right id."""
+    module, run = bootstrap
+    _uid, _k, _n, ok = run({})
+    assert ok
+    ident = mock_server.identity
+    alice = ident.seed_dataset("alice_in_wonderland")
+    impostor = ident.seed_dataset(alice["id"])  # a dataset whose NAME is alice's id
+    before = set(ident.dataset_rows)
+
+    shared = pc.resolve_shared_dataset(alice["id"])
+    assert shared["mode"] == "shared"
+    assert shared["dataset_id"] == alice["id"]
+    assert impostor["id"] not in shared["dataset_ids"]
+    assert set(ident.dataset_rows) == before  # nothing created
+
+
+def test_ungranted_dataset_picked_by_id_keeps_no_canonical_id(pc, bootstrap, mock_server):
+    """Someone else's dataset the role cannot hold, picked by id, gets no
+    canonical id (the caller addresses it by that id) and no parent copy."""
+    ident = mock_server.identity
+    _, tenant = ident.tenants_create(PRINCIPAL_KEY, "org")
+    stranger_key = ident.seed_owner_key("stranger@example.com")
+    stranger = ident.users["stranger@example.com"]["id"]
+    ident.tenant_add_user(PRINCIPAL_KEY, stranger, tenant["tenant_id"])
+    ident.tenant_select(stranger_key, tenant["tenant_id"])
+    foreign = ident.seed_dataset("their_notes", stranger)
+    module, run = bootstrap
+    _uid, _k, _n, ok = run({})
+    assert ok
+    before = set(ident.dataset_rows)
+
+    shared = pc.resolve_shared_dataset(foreign["id"])
+    assert shared["dataset_id"] == ""
+    assert set(ident.dataset_rows) == before
+
+
+def _parent_and_sibling_copies(pc, bootstrap, mock_server) -> tuple[str, str]:
+    """Two same-named datasets the shared role holds: the parent's canonical
+    ``agent_sessions`` and a sibling agent's copy (granted by the refresh).
+    Picking by name is ambiguous there, so the person picks by id."""
+    module, run = bootstrap
+    _uid, _k, _n, ok = run({})
+    assert ok
+    ident = mock_server.identity
+    parent_copy, _ = pc.resolve_active_dataset_ids("host-shared-1")
+    _, body = ident.plugins_provision("codex", PRINCIPAL_KEY)
+    sibling_copy = ident.seed_dataset("agent_sessions", body["agentId"])
+    assert pc.refresh_shared_memory("host-shared-1") is True
+    return parent_copy, sibling_copy["id"]
+
+
+def test_same_named_dataset_picked_by_id_is_the_write_target(pc, bootstrap, mock_server):
+    """Picked by id among same-named datasets, the picked one takes the saves.
+    Turned back into its name and re-picked, the parent's own copy won and the
+    saves landed in a dataset the person did not choose."""
+    parent_copy, sibling_copy = _parent_and_sibling_copies(pc, bootstrap, mock_server)
+
+    shared = pc.resolve_shared_dataset(sibling_copy)
+    assert shared["mode"] == "shared"
+    assert shared["dataset_id"] == sibling_copy
+    assert parent_copy in shared["dataset_ids"]  # the name's other copy stays readable
+    # The name itself still resolves to the parent's copy.
+    marker = pc.load_shared_memory_marker(mock_server.url)
+    assert marker["canonical"]["agent_sessions"] == parent_copy
+    assert pc.resolve_shared_dataset("agent_sessions")["dataset_id"] == parent_copy
+
+
+def test_refresh_keeps_a_dataset_picked_by_id(pc, bootstrap, mock_server):
+    """The idle watcher's refresh re-resolves by name; a dataset the person
+    picked by id stays the write target instead of the name's canonical copy."""
+    parent_copy, sibling_copy = _parent_and_sibling_copies(pc, bootstrap, mock_server)
+    host = "host-shared-1"
+    pc.switch_launch_record(
+        host,
+        session_id="s2",
+        dataset="agent_sessions",
+        conn_uuid="c2",
+        dataset_id=sibling_copy,
+        dataset_ids=[sibling_copy, parent_copy],
+        picked_id=sibling_copy,
+    )
+    pc.refresh_shared_memory(host)
+    write_id, read_ids = pc.resolve_active_dataset_ids(host)
+    assert write_id == sibling_copy
+    assert parent_copy in read_ids
+
+    # Switched to by name, the refresh moves the saves back to the canonical copy.
+    pc.switch_launch_record(
+        host,
+        session_id="s3",
+        dataset="agent_sessions",
+        conn_uuid="c3",
+        dataset_id=sibling_copy,
+        dataset_ids=[sibling_copy, parent_copy],
+    )
+    assert pc.refresh_shared_memory(host) is True
+    assert pc.resolve_active_dataset_ids(host)[0] == parent_copy
 
 
 def test_switch_record_carries_the_new_dataset_ids(pc):
@@ -444,19 +554,27 @@ def test_tenantless_user_with_agent_owned_data_stays_separated(
     assert ident.active_tenant.get(body["agentId"]) is None
 
 
-def test_reverted_migration_revokes_the_unused_agent_key(
-    suite, bootstrap, mock_server, monkeypatch
-):
+def test_revert_revokes_only_the_key_it_minted(suite, bootstrap, mock_server, monkeypatch):
+    """Shared memory could not be wired, so the fresh key is reverted. Other
+    machines hold keys for the same agent: the revert revokes the fresh key by
+    id, never every key of the agent."""
     monkeypatch.setenv("COGNEE_API_KEY", PRINCIPAL_KEY)
-    mock_server.identity.permissions_api = False
+    ident = mock_server.identity
+    other_machine = ident.plugins_provision(suite.name, PRINCIPAL_KEY)[1]["apiKey"]
+    ident.permissions_api = False
     module, run = bootstrap
     _uid, api_key, _n, ok = run({"api_key": PRINCIPAL_KEY})
     assert ok and api_key == PRINCIPAL_KEY
-    mock_server.assert_called("DELETE", f"/api/v1/integrations/plugins/{suite.name}")
-    record = mock_server.identity.plugin_agents[suite.name]
-    assert record["keys"] and all(
-        not mock_server.identity.valid_keys[k]["valid"] for k in record["keys"]
-    )
+    mock_server.assert_not_called("DELETE", f"/api/v1/integrations/plugins/{suite.name}")
+    revoked = [
+        c
+        for c in mock_server.calls
+        if c["method"] == "DELETE" and "/keys/" in c["path"] and suite.name in c["path"]
+    ]
+    assert len(revoked) == 1
+    assert ident.valid_keys[other_machine]["valid"] is True
+    minted = [k for k in ident.plugin_agents[suite.name]["keys"] if k != other_machine]
+    assert minted and all(not ident.valid_keys[k]["valid"] for k in minted)
 
 
 @pytest.mark.parametrize("suite", ALL_SUITES, ids=lambda s: s.name)
@@ -497,28 +615,108 @@ def test_auto_mode_fails_loudly_when_identity_unusable_and_no_principal(
     assert pc._api_key_with_source(mock_server.url) == (PRINCIPAL_KEY, "env_api_key")
 
 
-def test_parent_dataset_is_writable_via_role_only_once_granted(pc, mock_server, monkeypatch):
+def test_parent_dataset_is_writable_via_the_role_grant_the_server_reports(
+    pc, mock_server, monkeypatch
+):
+    """The agent's own permission query lists direct grants only; the shared
+    role's grants are asked for separately (a member may query its own role)
+    and unioned in. The marker's memo of attempted grants is not evidence."""
     rows = [{"id": "ds-parent", "name": "shared", "ownerId": "parent"}]
-    monkeypatch.setattr(
-        pc,
-        "_json_http_request",
-        lambda path, *a, **k: rows if path == "/api/v1/datasets/" else [],
-    )
+    role_grants: list[dict] = []
+    queried = []
+
+    def request(path, *a, **k):
+        if path == "/api/v1/datasets/":
+            return rows
+        queried.append(path)
+        if path.startswith("/api/v1/permissions/principals/role-1/"):
+            return role_grants
+        return []
+
+    monkeypatch.setattr(pc, "_json_http_request", request)
     marker = {
         "base_url": mock_server.url,
         "mode": "shared",
         "role_id": "role-1",
         "agent_id": "agent-1",
         "parent_user_id": "parent",
-        "granted": {},
+        "granted": {"ds-parent": "ok"},
     }
     pc._save_shared_memory_marker(dict(marker))
-    # Grant not (yet) confirmed: not offered as writable.
+    # The server does not report the grant: not writable, whatever the memo says.
     assert pc.list_writable_datasets("agent-1")["readonly_ids"] == ["ds-parent"]
-    pc._save_shared_memory_marker({**marker, "granted": {"ds-parent": "ok"}})
+    assert any(path.startswith("/api/v1/permissions/principals/role-1/") for path in queried)
+    role_grants.append({"id": "ds-parent"})
     listing = pc.list_writable_datasets("agent-1")
     assert [row["id"] for row in listing["datasets"]] == ["ds-parent"]
     assert listing["datasets"][0]["writable"] is True
+
+
+def test_tenant_wide_write_grant_counts_as_writable(pc, mock_server, monkeypatch):
+    """A dataset shared with the whole tenant is writable through the tenant
+    principal, which the own-user query does not list either."""
+    rows = [{"id": "ds-org", "name": "org", "ownerId": "someone"}]
+    queried = []
+
+    def request(path, *a, **k):
+        if path == "/api/v1/datasets/":
+            return rows
+        queried.append(path)
+        if path.startswith("/api/v1/permissions/principals/tenant-1/"):
+            return [{"id": "ds-org"}]
+        return []
+
+    monkeypatch.setattr(pc, "_json_http_request", request)
+    pc._save_shared_memory_marker(
+        {
+            "base_url": mock_server.url,
+            "mode": "shared",
+            "role_id": "role-1",
+            "tenant_id": "tenant-1",
+            "agent_id": "agent-1",
+            "parent_user_id": "parent",
+        }
+    )
+    listing = pc.list_writable_datasets("agent-1")
+    assert [row["id"] for row in listing["datasets"]] == ["ds-org"]
+    assert any(path.startswith("/api/v1/permissions/principals/role-1/") for path in queried)
+    # Separated memory asks about neither principal: the grants are the agent's own.
+    queried.clear()
+    pc._save_shared_memory_marker({"base_url": mock_server.url, "mode": "separated"})
+    assert pc.list_writable_datasets("agent-1")["readonly_ids"] == ["ds-org"]
+    assert all("/principals/agent-1/" in path for path in queried)
+
+
+def test_role_query_forbidden_means_no_role_grants(pc, mock_server, monkeypatch):
+    """An agent that left the role is refused the role query (403): its own
+    grants still count, the role's simply do not reach it — no error."""
+    from urllib.error import HTTPError
+
+    rows = [
+        {"id": "ds-parent", "name": "shared", "ownerId": "parent"},
+        {"id": "ds-own", "name": "own", "ownerId": "agent-1"},
+    ]
+
+    def request(path, *a, **k):
+        if path == "/api/v1/datasets/":
+            return rows
+        if path.startswith("/api/v1/permissions/principals/role-1/"):
+            raise HTTPError(path, 403, "not a member", {}, None)
+        return [{"id": "ds-own"}]
+
+    monkeypatch.setattr(pc, "_json_http_request", request)
+    pc._save_shared_memory_marker(
+        {
+            "base_url": mock_server.url,
+            "mode": "shared",
+            "role_id": "role-1",
+            "agent_id": "agent-1",
+            "parent_user_id": "parent",
+        }
+    )
+    listing = pc.list_writable_datasets("agent-1")
+    assert [row["id"] for row in listing["datasets"]] == ["ds-own"]
+    assert listing["readonly_ids"] == ["ds-parent"]
 
 
 def test_ungranted_same_named_dataset_is_kept_out_of_recall(
@@ -712,3 +910,91 @@ def test_launch_ids_write_yields_to_an_in_progress_switch(pc, monkeypatch):
     assert pc.resolve_active_dataset_ids("host-ids-lock") == ("", [])
     assert pc.set_launch_dataset_ids("host-ids-lock", "ds-a", ["ds-a"]) is True
     assert pc.resolve_active_dataset_ids("host-ids-lock") == ("ds-a", ["ds-a"])
+
+
+# -- Coding memory: the coding agent itself gets delete on its write target (SDK-1336) ----
+
+
+def _coding_only(suite):
+    if suite.name not in ("claude-code", "codex"):
+        pytest.skip("coding memory ships for Claude Code and Codex only")
+
+
+def _recording_control(pc, monkeypatch, deny=()):
+    calls = []
+
+    def control(path, body, *, api_key=None, **kwargs):
+        principal, permission = path.split("/datasets/", 1)[1].split("?permission_name=")
+        calls.append((principal, permission, tuple(body)))
+        return (403, {}) if permission in deny else (200, {})
+
+    monkeypatch.setattr(pc, "_control_plane_request", control)
+    return calls
+
+
+def test_the_shared_role_never_gets_delete(pc, suite, monkeypatch):
+    """Read+write only for the role every sibling agent is in, coding mode or not."""
+    _coding_only(suite)
+    monkeypatch.setenv("COGNEE_CODING_MEMORY", "true")
+    calls = _recording_control(pc, monkeypatch)
+    holds = pc._grant_role_on_datasets(PRINCIPAL_KEY, "role-1", ["ds-1", "ds-2"], {})
+    assert holds == {"ds-1", "ds-2"}
+    assert {permission for _, permission, _ in calls} == {"read", "write"}
+
+
+@pytest.mark.parametrize("coding", [False, True])
+def test_the_coding_agent_gets_delete_on_its_write_target_only(pc, suite, monkeypatch, coding):
+    _coding_only(suite)
+    if coding:
+        monkeypatch.setenv("COGNEE_CODING_MEMORY", "true")
+    else:
+        monkeypatch.delenv("COGNEE_CODING_MEMORY", raising=False)
+    calls = _recording_control(pc, monkeypatch)
+    marker = {}
+    pc._grant_agent_delete(PRINCIPAL_KEY, "agent-1", "ds-write", marker)
+    assert calls == ([("agent-1", "delete", ("ds-write",))] if coding else [])
+
+    # Memoised: a later session start asks nothing again.
+    calls.clear()
+    pc._grant_agent_delete(PRINCIPAL_KEY, "agent-1", "ds-write", marker)
+    assert calls == []
+
+
+def test_an_existing_install_gets_delete_on_upgrade(pc, suite, monkeypatch):
+    """A marker from before this change (read+write granted, no delete memo)."""
+    _coding_only(suite)
+    monkeypatch.setenv("COGNEE_CODING_MEMORY", "true")
+    calls = _recording_control(pc, monkeypatch)
+    marker = {"granted": {"ds-write": "ok"}}
+    pc._grant_agent_delete(PRINCIPAL_KEY, "agent-1", "ds-write", marker)
+    assert calls == [("agent-1", "delete", ("ds-write",))]
+    assert marker["delete_granted"] == {"ds-write": "ok"}
+
+
+def test_a_delete_denial_is_memoised_and_keeps_read_write(pc, suite, monkeypatch):
+    _coding_only(suite)
+    monkeypatch.setenv("COGNEE_CODING_MEMORY", "true")
+    _recording_control(pc, monkeypatch, deny=("delete",))
+    marker = {"granted": {"ds-write": "ok"}}
+    pc._grant_agent_delete(PRINCIPAL_KEY, "agent-1", "ds-write", marker)
+    assert marker["granted"] == {"ds-write": "ok"}
+    assert isinstance(marker["delete_granted"]["ds-write"], dict)  # denied, retried hourly
+
+
+def test_shared_memory_grants_delete_to_the_agent_on_the_write_target(
+    pc, bootstrap, mock_server, monkeypatch, suite
+):
+    """End to end against the fake server: after wiring with coding mode on, the
+    agent holds delete on the launch's dataset, the shared role holds none."""
+    _coding_only(suite)
+    monkeypatch.setenv("COGNEE_CODING_MEMORY", "true")
+    ident = mock_server.identity
+    _module, run = bootstrap
+    _uid, _agent_key, _n, ok = run({})
+    assert ok
+    write_id, _read_ids = pc.resolve_active_dataset_ids("host-shared-1")
+    marker = pc.load_shared_memory_marker(mock_server.url)
+    assert write_id
+    assert "delete" in ident.acl[write_id].get(marker["agent_id"], set())
+    for dataset_id, principals in ident.acl.items():
+        assert "delete" not in principals.get(marker["role_id"], set()), dataset_id

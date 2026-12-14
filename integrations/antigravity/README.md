@@ -65,8 +65,8 @@ Antigravity follows the same identity model as the Claude Code and Codex plugins
 
 - `COGNEE_PLUGIN_IDENTITY` — `auto` (default) provisions a dedicated agent identity only
   in service of shared agent memory and falls back to your principal key when that
-  cannot be wired; `true` requires an identity (create-only, never rotating a key
-  another machine holds) and never falls back to the owner; `false` runs as the
+  cannot be wired; `true` requires an identity (never revoking a key another
+  machine holds; see the Claude Code plugin README, "Keys and multiple machines") and never falls back to the owner; `false` runs as the
   principal. The server's plugin registry must list `antigravity` for provisioning to
   succeed; until it does, `auto` stays on the principal.
 - `COGNEE_SHARED_AGENT_MEMORY` — on by default: every plugin agent of your user joins
@@ -76,6 +76,9 @@ Antigravity follows the same identity model as the Claude Code and Codex plugins
   the shared role). See the Claude Code plugin README for the full description.
 - `COGNEE_PLUGIN_READ_DATASET_IDS` — a JSON array of dataset UUIDs for federated graph
   recall; session history stays scoped to its own dataset.
+- The `cognee-keys` skill lists and revokes the plugin agent's per-machine API keys
+  (`scripts/plugin-keys.py list` / `revoke <id>`) — the way out when a session start
+  reports the agent is full of keys in use.
 
 The doctor shows the effective state under **API Key Source** and **Memory Sharing**.
 
@@ -89,7 +92,7 @@ setting only matters once an identity exists.
 | `COGNEE_PLUGIN_IDENTITY` \ `COGNEE_SHARED_AGENT_MEMORY` | `true` (default) | `false` |
 |---|---|---|
 | `auto` (default) | **Shared memory, graceful.** Provisions an identity when the server allows it, wires the shared role, and falls back to your principal key whenever that cannot be done. | **Principal, unless already provisioned.** A fresh install never provisions (`auto` provisions only in service of sharing). An identity provisioned earlier is kept, leaves the shared role, and writes to its own private dataset. |
-| `true` | **Shared memory, strict.** Same wiring; any obstacle (no `create_only` support, a credential bound to another principal, a rejected key) is an error — never a silent fall back to the owner's key. | **Separated identities, strict.** Each plugin is its own agent with its own private memory, blind to your other datasets. This is the isolation mode: a leaked or revoked plugin key affects only that plugin. |
+| `true` | **Shared memory, strict.** Same wiring; any obstacle (a server that does not add plugin keys per machine, an identity at its key limit, a credential bound to another principal, a rejected key that cannot be replaced) is an error — never a silent fall back to the owner's key. | **Separated identities, strict.** Each plugin is its own agent with its own private memory, blind to your other datasets. This is the isolation mode: a leaked or revoked plugin key affects only that plugin. |
 | `false` | **Principal only.** The sharing setting has no effect. | **Principal only.** Identical to the cell above. |
 
 Practical reading: leave both at their defaults for one memory across all of your plugins;
@@ -147,6 +150,21 @@ The codebase skill uses the current code-graph indexing and search endpoints.
 The plugin follows dataset changes recorded for a conversation and includes its
 retired sessions in final sync.
 
+**Recall mode.** With a remote Cognee server, graph recall names no dataset by
+default (`auto`): a cognee 1.6.6 server picks the readable dataset(s) most likely
+to hold the answer, and saves still go to the active dataset. Set
+`COGNEE_PLUGIN_RECALL_MODE=pinned` (exported or in `~/.cognee/.env`) to keep recall
+on the active dataset. For one session, `python3 scripts/switch-dataset.py pin`
+restricts recall to the dataset in use, `switch-dataset.py auto` lifts it, and
+`switch-dataset.py --list` shows the mode in effect. `COGNEE_PLUGIN_READ_DATASET_IDS`
+always restricts recall to its datasets. The recall mode applies to recall over
+HTTP; local mode's in-process recall names no dataset either way.
+The status at the top of the injected context reads `cognee: auto (<dataset>) · cloud`
+while recall is auto and `cognee: <dataset> · cloud` once it is pinned. A configured
+non-default `COGNEE_PLUGIN_DATASET` with no recall mode set gets a one-time notice at
+session start (once per machine and dataset) that recall now searches every dataset
+you can read.
+
 ## Verify
 
 Re-run the native validator after changing the package:
@@ -160,6 +178,6 @@ installing the plugin or changing local Antigravity configuration.
 
 ## Capture, events, and project memory
 
-The shared Python hooks support capture opt-out (`COGNEE_CAPTURE=0`), tool/path filtering and credential redaction before buffering or upload. See [the shared controls](../claude-code/README.md#automatic-capture-controls) and [configuration precedence](../CONFIGURATION.md). Structured log migration is documented in [EVENTS.md](EVENTS.md).
+The shared Python hooks support capture opt-out (`COGNEE_CAPTURE=0`), tool/path filtering, credential redaction before buffering or upload, and `<private>…</private>` spans that never leave the hooks, explicit remember included. See [the shared controls](../claude-code/README.md#automatic-capture-controls) and [configuration precedence](../CONFIGURATION.md). Structured log migration is documented in [EVENTS.md](EVENTS.md).
 
 Project node sets (`COGNEE_PROJECT_NODE_SET=auto` or a fixed name) and verified companion routing (`COGNEE_SESSION_COMPANION_DATASET=1`) follow the same contract as Claude Code/Codex. They require the server extension in [cognee#4948](https://github.com/topoteretes/cognee/pull/4948); unverified companions fall back to the primary dataset and unsupported project tags keep capture queued. Both features default off. A named project (or `COGNEE_RECALL_PROJECT_NODE_SET`, recall only) also scopes graph recall to that node set plus `COGNEE_RECALL_SHARED_NODE_SETS` (default `global,user_context`); `COGNEE_RECALL_PROJECT_SCOPE=false` turns the scoping off.
