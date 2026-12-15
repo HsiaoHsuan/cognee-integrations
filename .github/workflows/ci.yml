@@ -104,9 +104,18 @@ jobs:
         working-directory: integrations/${{ matrix.integration }}
         run: uv sync --locked --dev
 
+      # A plugin whose runtime package must stay out of its dependencies (hermes-agent:
+      # cognee's pins conflict with Hermes's own) lists it here so its tests still run
+      # against it.
+      - name: Install local-mode requirements
+        if: hashFiles(format('integrations/{0}/local-mode-requirements.txt', matrix.integration)) != ''
+        working-directory: integrations/${{ matrix.integration }}
+        run: uv pip install -r local-mode-requirements.txt
+
       - name: Run tests
         working-directory: integrations/${{ matrix.integration }}
-        run: uv run pytest tests/ -v
+        # --no-sync: a re-sync to uv.lock would undo the step above.
+        run: uv run --no-sync pytest tests/ -v
 
   # The hook-based plugins (claude-code, codex, antigravity) must run under the
   # oldest python3 users commonly have on PATH — macOS's Xcode Command Line Tools
@@ -118,8 +127,12 @@ jobs:
   test-hooks-python39:
     needs: detect-changes
     if: ${{ contains(needs.detect-changes.outputs.python, '"tests"') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Pinned: ubuntu-latest is Ubuntu 26.04, for which setup-python has no
+    # 3.9 build (3.9 is end-of-life; builds stop at 24.04).
+    runs-on: ubuntu-24.04
+    # The whole shared suite on one runner takes close to 20 minutes now, and
+    # a run cut off at 99% says nothing about the code.
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -157,11 +170,21 @@ jobs:
       # n8n's dev toolchain (@n8n/node-cli -> n8n-workflow 2.x -> @n8n/expression-runtime)
       # pulls in isolated-vm 7, a native module that requires Node >= 24 and compiles
       # from source at install time. Node 20 fails that compile, so n8n gets Node 24
-      # (the version n8n 2.x itself requires); the other integrations stay on 20.
+      # (the version n8n 2.x itself requires).
+      #
+      # vscode gets Node 22: its packaging tool @vscode/vsce 4.x and its dependency
+      # @azure/identity 4.14+ both declare Node >= 22. npm only warns about that on
+      # Node 20, so the job would stay green while running outside what they support.
+      #
+      # openclaw-skills gets Node 24: its dev dependency openclaw 2026.11+ has an install
+      # script that exits with an error on Node older than 24.16, so `npm install` fails
+      # on Node 20 and 22.
+      #
+      # The other integrations stay on 20.
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.integration == 'n8n' && '24' || '20' }}
+          node-version: ${{ (matrix.integration == 'n8n' || matrix.integration == 'openclaw-skills') && '24' || matrix.integration == 'vscode' && '22' || '20' }}
 
       - name: Build local dependencies
         if: matrix.integration == 'openclaw-skills'

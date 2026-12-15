@@ -70,18 +70,24 @@ def hermetic_env(request, monkeypatch, tmp_path):
     The shared state files under ``~/.cognee-plugin/hermes/`` are re-pointed at
     the test's tmp dir for the same reason the env is scrubbed: the dataset
     overrides a developer switched, the repos they indexed for code recall,
-    their cached update check and their buffered capture writes would otherwise
-    leak into (and be written by) the hermetic suite.
+    their cached update check, their buffered capture writes and their cognee
+    runtime venv would otherwise leak into (and be written by) the hermetic
+    suite.
     """
     if request.module.__name__.rsplit(".", 1)[-1] in _LIVE_MODULES:
         return
     for name in list(os.environ):
         if name.startswith(_SCRUBBED_PREFIXES):
             monkeypatch.delenv(name, raising=False)
+    # Memory credit (on in real use) adds tags and an instruction to recall
+    # output; the suite's format tests assert that output exactly, so it is off
+    # here and test_memory_credit.py turns it on.
+    monkeypatch.setenv("COGNEE_PLUGIN_CITE_MEMORY", "off")
 
     from cognee_integration_hermes import (
         code_graph,
         dataset_overrides,
+        runtime_env,
         update_check,
         write_buffer,
     )
@@ -90,6 +96,24 @@ def hermetic_env(request, monkeypatch, tmp_path):
     monkeypatch.setattr(dataset_overrides, "_OVERRIDES_PATH", tmp_path / "dataset-overrides.json")
     monkeypatch.setattr(update_check, "_CACHE_PATH", tmp_path / "update-check.json")
     monkeypatch.setattr(write_buffer, "WRITE_BUFFER_PATH", tmp_path / "pending-entries.json")
+    # A developer's own runtime venv, ready or outdated, must not decide whether
+    # a test's server spawn finds a runtime.
+    monkeypatch.setattr(runtime_env, "RUNTIME_DIR", tmp_path / "runtime")
+    monkeypatch.setattr(runtime_env, "VENV_DIR", tmp_path / "runtime" / "venv")
+    monkeypatch.setattr(runtime_env, "READY_MARKER", tmp_path / "runtime" / "ready.json")
+    # Nor may a developer's running cognee server: install-runtime would stop it
+    # (or refuse to install while it answers), and its /health version would
+    # decide whether a test's server is current.
+    monkeypatch.setattr(runtime_env, "plugin_servers", lambda interpreters=None: [])
+    monkeypatch.setattr(runtime_env, "_server_answering", lambda port: False)
+    # The once-per-dataset recall note: its markers, and one waiting from another test.
+    from cognee_integration_hermes import recall_notice
+
+    monkeypatch.setattr(recall_notice, "NOTICE_DIR", tmp_path / "notices")
+    monkeypatch.setattr(recall_notice, "_pending", {})
+    from cognee_integration_hermes import server_bootstrap
+
+    monkeypatch.setattr(server_bootstrap, "health_version", lambda url, timeout=2.0: "")
 
 
 @pytest.fixture(autouse=True)

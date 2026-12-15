@@ -89,6 +89,14 @@ _AGENT_KEY_CACHE = _PLUGIN_DIR / "agent_key.json"
 # session start / watcher refresh only issues the calls that are still missing.
 AGENT_ROLE_NAME = "cognee-agent"
 _SHARED_MEMORY_MARKER = _PLUGIN_DIR / "shared_memory.json"
+#: Written when the server refused this machine a key because the plugin's
+#: agent is full (409); SessionStart warns from it until the machine gets its
+#: own key again.
+_KEY_LIMIT_MARKER = _PLUGIN_DIR / "key_limit.json"
+#: How the plugin is named in user-facing messages.
+#: How a user invokes the key management command (``plugin-keys.py``) here.
+KEYS_COMMAND_HINT = "the cognee-keys skill"
+PLUGIN_LABEL = "Antigravity"
 # Host-session-id -> generated Cognee session-id map. The host (Antigravity)
 # session id is used ONLY as a local correlation key so every hook process of a
 # single launch resolves the SAME Cognee session id; it is never sent to Cognee
@@ -427,7 +435,20 @@ def resolve_active_dataset(host_key: str = "") -> str:
         ds = str(rec.get("dataset") or "").strip()
         if ds:
             return ds
-    return str(os.environ.get("COGNEE_PLUGIN_DATASET", "") or "").strip() or _DEFAULT_DATASET_NAME
+    return configured_dataset_name(os.environ.get("COGNEE_PLUGIN_DATASET", ""))
+
+
+def configured_dataset_name(value: object) -> str:
+    """A dataset name from the env or config, or the default when it is unset.
+
+    "auto" is reserved (``switch-dataset.py auto`` sets the recall mode), so a
+    configured "auto" means the default dataset. The recall mode is
+    COGNEE_PLUGIN_RECALL_MODE's business, not this name's.
+    """
+    name = str(value or "").strip()
+    if not name or name.lower() == "auto":
+        return _DEFAULT_DATASET_NAME
+    return name
 
 
 def resolve_active_dataset_ids(host_key: str = "") -> tuple[str, list[str]]:
@@ -553,6 +574,8 @@ def shell_runtime_overrides(service_url: str = "") -> dict:
         "dataset_id": write_id,
         "dataset_ids": ",".join(read_ids),
         "api_key": active_agent_key(service_url),
+        # "1" when graph recall names no dataset (auto, routed server-side).
+        "recall_auto": "1" if auto_recall_active(host_key) else "",
     }
 
 
@@ -627,6 +650,7 @@ def switch_launch_record(
     conn_uuid: str,
     dataset_id: str = "",
     dataset_ids: list[str] | None = None,
+    picked_id: str = "",
 ) -> dict:
     """Atomically point the launch at a new (session, dataset, connection).
 
@@ -654,6 +678,7 @@ def switch_launch_record(
             conn_uuid=conn_uuid,
             dataset_id=dataset_id,
             dataset_ids=dataset_ids,
+            picked_id=picked_id,
         )
 
 
@@ -665,6 +690,7 @@ def _switch_launch_record_locked(
     conn_uuid: str,
     dataset_id: str,
     dataset_ids: list[str] | None,
+    picked_id: str = "",
 ) -> dict:
     rec = _read_map_record(host_key)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -686,9 +712,15 @@ def _switch_launch_record_locked(
             # write to the new name would otherwise land in the previous dataset.
             "dataset_id": str(dataset_id or "").strip(),
             "dataset_ids": [str(x).strip() for x in (dataset_ids or []) if str(x).strip()],
+            # The dataset the person picked by id, kept as the write target by
+            # the periodic refresh (which re-resolves by name; see
+            # refresh_shared_memory). Empty when picked by name.
+            "dataset_picked_id": str(picked_id or "").strip(),
             "conn_uuid": str(conn_uuid),
             "switched_at": now,
             "touched": touched,
+            # Picking a dataset restricts recall to it (see recall_is_pinned).
+            "recall_pinned": True,
         }
     )
     merged.setdefault("created_at", now)
@@ -710,6 +742,119 @@ def _switch_launch_record_locked(
         },
     )
     return _read_map_record(host_key) or merged
+
+
+# ── Recall mode: auto (dataset routing) or pinned ─────────────────────────
+#
+# Saves always go to the launch's ONE dataset (a Cognee session never spans
+# two), but graph recall defaults to "auto": it names no dataset, so a cognee
+# 1.6.6 server routes the query to the readable dataset(s) most likely to hold
+# the answer (SDK-1317); an older server searches every readable dataset.
+# COGNEE_PLUGIN_RECALL_MODE (auto | pinned, exported or in ~/.cognee/.env)
+# sets the mode a session starts in; auto by default. The session's own choice
+# wins over it: picking or switching to a dataset (``switch-dataset.py <name>``
+# or ``pin``) pins recall to the active dataset, ``switch-dataset.py auto``
+# unpins. An explicit read set (COGNEE_PLUGIN_READ_DATASET_IDS) always scopes
+# recall. COGNEE_PLUGIN_DATASET only names the dataset saves go to; it says
+# nothing about the recall mode.
+
+# Why recall is restricted rather than auto (``recall_mode``'s reason).
+RECALL_PIN_PICKED = "dataset_picked"  # this launch pinned recall or switched dataset
+RECALL_PIN_CONFIGURED = "configured_pin"  # COGNEE_PLUGIN_RECALL_MODE=pinned
+RECALL_PIN_READ_SET = "read_dataset_ids"  # COGNEE_PLUGIN_READ_DATASET_IDS is an explicit scope
+
+RECALL_MODES = ("auto", "pinned")
+_recall_mode_invalid_logged = False
+
+
+def configured_recall_mode() -> str:
+    """COGNEE_PLUGIN_RECALL_MODE: ``"auto"`` (the default) or ``"pinned"``.
+
+    Read from the environment, which holds ~/.cognee/.env too (loaded at import).
+    Case and surrounding whitespace are ignored. An unknown value means auto,
+    logged once per process (``recall_mode_invalid``).
+    """
+    global _recall_mode_invalid_logged
+    raw = os.environ.get("COGNEE_PLUGIN_RECALL_MODE", "")
+    value = raw.strip().lower()
+    if value in RECALL_MODES:
+        return value
+    if value and not _recall_mode_invalid_logged:
+        _recall_mode_invalid_logged = True
+        hook_log("recall_mode_invalid", {"value": raw[:100]})
+    return "auto"
+
+
+def recall_pin_reason(host_key: str = "") -> str:
+    """Why recall is pinned to the launch's dataset, or "" when it is not.
+
+    Precedence: the launch record's own ``recall_pinned`` wins either way —
+    picking or pinning a dataset writes True, ``switch-dataset.py auto`` writes
+    False (and so lifts a configured pin for that launch). A record written
+    before recall modes existed has no ``recall_pinned``; a switch on it
+    (``switched_at``) was an explicit pick, so it stays pinned. Otherwise the
+    configured mode applies (``configured_recall_mode``).
+    """
+    host_key = _sanitize_session_key(host_key) or get_session_key()
+    rec = _read_map_record(host_key) if host_key else {}
+    if "recall_pinned" in rec:
+        return RECALL_PIN_PICKED if rec.get("recall_pinned") is True else ""
+    if rec.get("switched_at"):
+        return RECALL_PIN_PICKED
+    if configured_recall_mode() == "pinned":
+        return RECALL_PIN_CONFIGURED
+    return ""
+
+
+def recall_is_pinned(host_key: str = "") -> bool:
+    """True when recall is restricted to the launch's dataset (see ``recall_pin_reason``)."""
+    return bool(recall_pin_reason(host_key))
+
+
+def set_recall_pinned(host_key: str, pinned: bool) -> dict:
+    """Pin or unpin recall to the launch's dataset; returns the record on disk."""
+    host_key = _sanitize_session_key(host_key) or get_session_key()
+    if not host_key:
+        raise ValueError("set_recall_pinned: no host session key")
+    from _file_lock import file_lock
+
+    # The switch lock: a concurrent switch rewrites the same record.
+    lock_path = _session_map_path(host_key).with_suffix(".switch.lock")
+    with file_lock(lock_path, timeout=_float_env("COGNEE_SWITCH_LOCK_TIMEOUT", 5.0)) as held:
+        if not held:
+            raise RuntimeError("Another dataset switch is in progress for this launch")
+        rec = _read_map_record(host_key)
+        if not rec:
+            raise RuntimeError("set_recall_pinned: launch record not found")
+        merged = {**rec, "recall_pinned": bool(pinned)}
+        _write_map_record(host_key, merged)
+    hook_log("recall_mode_set", {"host_key": host_key, "pinned": bool(pinned)})
+    return _read_map_record(host_key) or merged
+
+
+def recall_mode(host_key: str = "") -> tuple[str, str]:
+    """The recall mode in effect: ``("auto", "")`` or ``("pinned", <reason>)``.
+
+    ``reason`` is one of the ``RECALL_PIN_*`` values. Reads only local state
+    (the launch record and the environment): auto recall needs no server probe.
+    """
+    # The user's own federated read set is an explicit scope, and the recall
+    # request sends it over any pin (recall_fields), so it is checked first.
+    if os.environ.get("COGNEE_PLUGIN_READ_DATASET_IDS", "").strip():
+        return "pinned", RECALL_PIN_READ_SET
+    reason = recall_pin_reason(host_key)
+    if reason:
+        return "pinned", reason
+    return "auto", ""
+
+
+def auto_recall_active(host_key: str = "") -> bool:
+    """True when graph recall should name no dataset and let the server route it.
+
+    Also the recall mode every surface reports: when this is False, recall
+    reads one dataset (or the user's read set), so it is shown as restricted.
+    """
+    return recall_mode(host_key)[0] == "auto"
 
 
 def resolve_host_key_outside_hook(cwd: str = "") -> tuple[str, str]:
@@ -804,16 +949,84 @@ def _candidate_host_pids() -> set[int]:
     return pids
 
 
+def _principal_write_dataset_ids(
+    principal_id: str,
+    *,
+    api_key=None,
+    service_url: str = "",
+    timeout: float,
+    tolerate_forbidden: bool = False,
+) -> set[str] | None:
+    """Ids of the datasets ``principal_id`` holds a direct write grant on.
+
+    None when the server has no permissions route (404/405). Any other
+    rejection propagates — a denied permission query must never downgrade to
+    an ownership guess — except a 403 on a query the caller may legitimately
+    be refused (``tolerate_forbidden``: the shared role, after the agent left
+    it), which is an empty answer: those grants simply do not reach the caller.
+    """
+    try:
+        allowed = _json_http_request(
+            f"/api/v1/permissions/principals/{urllib.parse.quote(principal_id, safe='')}/datasets"
+            "?permission_name=write",
+            method="GET",
+            timeout=timeout,
+            api_key=api_key,
+            base_url=service_url or _local_api_url(),
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 405):
+            return None
+        if exc.code == 403 and tolerate_forbidden:
+            return set()
+        raise
+    if not isinstance(allowed, list):
+        return set()
+    return {str(row.get("id")) for row in allowed if isinstance(row, dict)}
+
+
+def effective_write_dataset_ids(
+    user_id: str, *, api_key=None, service_url: str = "", timeout: float = 15.0
+) -> set[str] | None:
+    """Every dataset id the identity can write: direct, role and tenant grants.
+
+    ``GET /permissions/principals/{user}/datasets`` lists a user's DIRECT write
+    grants only; a grant held through a role — shared agent memory's
+    ``cognee-agent`` role on the parent user's datasets — or through the tenant
+    (a dataset shared tenant-wide) does not appear there. The server lets a
+    member ask about its own role and its own tenant, so under a live shared
+    marker both are fetched and unioned in. None when the server has no
+    permissions route at all.
+    """
+    writable = _principal_write_dataset_ids(
+        user_id, api_key=api_key, service_url=service_url, timeout=timeout
+    )
+    if writable is None:
+        return None
+    shared = load_shared_memory_marker(service_url)
+    if not (shared_memory_enabled() and shared.get("mode") == "shared"):
+        return writable
+    for principal_id in (shared.get("role_id"), shared.get("tenant_id")):
+        if not principal_id:
+            continue
+        granted = _principal_write_dataset_ids(
+            str(principal_id),
+            api_key=api_key,
+            service_url=service_url,
+            timeout=timeout,
+            tolerate_forbidden=True,
+        )
+        writable = writable | (granted or set())
+    return writable
+
+
 def list_writable_datasets(user_id: str = "", *, timeout: float = 15.0) -> dict:
     """Use effective permissions. Ownership cannot prove absence of write access.
 
-    ``GET /permissions/principals/{user}/datasets?permission_name=write`` lists
-    the caller's DIRECT write grants. A grant held through a role — shared agent
-    memory's ``cognee-agent`` role on the parent user's datasets — does not
-    appear there, so under a live shared-memory marker the parent's datasets
-    count as writable too. Without the permissions route (older server) the
-    owner match is the only evidence, and ``writable`` stays None when even that
-    cannot be judged. Returns::
+    Writable is what the server grants the identity directly plus through the
+    shared-memory role (see ``effective_write_dataset_ids``). Without the
+    permissions route (older server) the owner match is the only evidence, and
+    ``writable`` stays None when even that cannot be judged. Returns::
 
         {"datasets": [{"name", "id", "owner_id", "writable": True|None}],
          "readonly": [names], "readonly_ids": [ids], "hidden_readonly": N,
@@ -848,40 +1061,15 @@ def list_writable_datasets(user_id: str = "", *, timeout: float = 15.0) -> dict:
             user_id = str(me.get("id") or "") if isinstance(me, dict) else ""
         except urllib.error.HTTPError as exc:
             hook_log("users_me_lookup_failed", {"status": exc.code, "where": "list_datasets"})
-    writable_ids = None
-    if user_id:
-        try:
-            allowed = _json_http_request(
-                f"/api/v1/permissions/principals/{urllib.parse.quote(user_id, safe='')}/datasets"
-                "?permission_name=write",
-                method="GET",
-                timeout=timeout,
-            )
-            if isinstance(allowed, list):
-                writable_ids = {str(row.get("id")) for row in allowed}
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (404, 405):
-                raise
-    shared_parent = ""
-    role_granted: dict = {}
-    shared = load_shared_memory_marker()
-    if shared_memory_enabled() and shared.get("mode") == "shared":
-        shared_parent = str(shared.get("parent_user_id") or "")
-        role_granted = shared.get("granted") if isinstance(shared.get("granted"), dict) else {}
+    writable_ids = effective_write_dataset_ids(user_id, timeout=timeout) if user_id else None
     rows = []
     for item in items:
         owner = str(item.get("owner_id") or item.get("ownerId") or "")
         ident = str(item.get("id") or "")
-        # Writable through the shared role only once the grant is confirmed —
-        # a transient failure leaves a parent-owned dataset ungranted until the
-        # next refresh, and it must not be offered as writable meanwhile.
-        via_role = (
-            bool(shared_parent) and owner == shared_parent and role_granted.get(ident) == "ok"
-        )
         if writable_ids is not None:
-            writable = ident in writable_ids or via_role
+            writable = ident in writable_ids
         else:
-            writable = True if owner and (owner == user_id or via_role) else None
+            writable = True if owner and owner == user_id else None
         rows.append(
             {
                 "name": str(item.get("name") or ""),
@@ -1937,6 +2125,9 @@ def record_improve_success(session_id: str, dataset: str, trigger: str) -> None:
             {
                 "session_id": session_id,
                 "dataset": dataset,
+                # The dataset the conversation was saved to: a later failed
+                # attempt overwrites ``dataset`` but keeps this (sync_notice).
+                "improved_dataset": dataset,
                 "last_improved_at": time.time(),
                 "turn_count_at_improve": read_turn_count(session_id),
                 "trigger": trigger,
@@ -2172,7 +2363,12 @@ def load_cached_agent_id(service_url: str = "") -> str:
 
 
 def save_cached_agent_key(
-    service_url: str, key: str, agent_id: str = "", *, principal_key: str = ""
+    service_url: str,
+    key: str,
+    agent_id: str = "",
+    *,
+    principal_key: str = "",
+    key_id: str = "",
 ) -> None:
     if not str(key or "").strip():
         return
@@ -2181,6 +2377,9 @@ def save_cached_agent_key(
             "base_url": _normalize_service_url(service_url),
             "api_key": str(key).strip(),
             "agent_id": str(agent_id or ""),
+            # The server-side id of this machine's key (additive servers): what a
+            # revert revokes, so no other machine's key is touched.
+            "key_id": str(key_id or ""),
             "plugin_key": PLUGIN_KEY,
             "principal_fingerprint": _principal_fingerprint(principal_key),
             "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -2721,6 +2920,20 @@ def ensure_shared_memory(
     # write target nor part of the recall set (one unreadable id would fail the
     # whole recall). With no eligible copy the parent creates its own.
     write_id, read_ids = "", []
+    picked_id = ""
+    by_id = next((row for row in datasets if row["id"] == dataset), None) if dataset else None
+    if by_id is not None:
+        # A dataset picked by its id (the switch addresses another principal's
+        # dataset that way) resolves as that row, never as a name: matched by
+        # name, the id would create — or land in — a dataset NAMED after it.
+        # It also stays the write target: re-picked among its same-named
+        # datasets, the parent's own copy would win and the saves would land
+        # there instead of in the dataset the person chose. A row the shared
+        # role cannot hold keeps no canonical id, so the caller addresses it by
+        # that id.
+        eligible_row = by_id["owner_id"] == parent_id or by_id["id"] in role_holds
+        dataset = by_id["name"] if eligible_row else ""
+        picked_id = by_id["id"] if eligible_row else ""
     if dataset:
         same_name = [row for row in datasets if row["name"] == dataset]
         eligible = [
@@ -2746,10 +2959,13 @@ def ensure_shared_memory(
             role_holds |= _grant_role_on_datasets(principal_key, role_id, [created["id"]], marker)
             eligible = [created]
         if eligible:
-            write_id = _pick_canonical(eligible, parent_id)["id"]
+            # The canonical map records what the NAME resolves to: a dataset
+            # picked by id is written to without becoming the name's copy.
+            name_id = _pick_canonical(eligible, parent_id)["id"]
+            write_id = picked_id or name_id
             canonical = marker.setdefault("canonical", {})
             if isinstance(canonical, dict):
-                canonical[dataset] = write_id
+                canonical[dataset] = name_id
             read_ids = [write_id] + [
                 row["id"]
                 for row in same_name
@@ -2816,11 +3032,17 @@ def refresh_shared_memory(host_key: str = "") -> bool:
     shared = resolve_shared_dataset(dataset)
     if shared["mode"] != "shared" or not shared["dataset_id"]:
         return False
+    write_id, read_ids = shared["dataset_id"], list(shared["dataset_ids"])
+    # A dataset the person picked by id stays the write target while it is
+    # still one of the name's readable datasets: resolved by name alone, a
+    # same-named dataset the parent owns would take the saves over.
+    picked = str(_read_map_record(host_key).get("dataset_picked_id") or "").strip()
+    if picked and picked != write_id and picked in read_ids:
+        write_id = picked
+        read_ids = [picked] + [x for x in read_ids if x != picked]
     # ``dataset=`` pins the ids to the dataset they were resolved for: a switch
     # that completed during the resolution above leaves the record untouched.
-    return set_launch_dataset_ids(
-        host_key, shared["dataset_id"], shared["dataset_ids"], dataset=dataset
-    )
+    return set_launch_dataset_ids(host_key, write_id, read_ids, dataset=dataset)
 
 
 def plugin_identity_mode(config: dict | None = None) -> str:
@@ -4809,24 +5031,106 @@ def write_outcome_ambiguous(exc: Exception) -> bool:
     return True
 
 
-def disconnect_plugin_agent_via_http(*, principal_key: str, timeout: float = 20.0) -> bool:
-    """DELETE /api/v1/integrations/plugins/{PLUGIN_KEY}: revoke this plugin's agent keys.
+def revoke_minted_agent_key(*, principal_key: str, key_id: str, timeout: float = 20.0) -> bool:
+    """Revoke the key this machine just minted and nobody will hold. Best-effort.
 
-    The agent user and its data stay (re-provisioning later revives the same
-    identity with a fresh key). Used when SessionStart discards a key it just
-    minted, so no valid key nobody holds is left behind. Best-effort.
+    Only that key goes (``DELETE /plugins/{plugin_key}/keys/{key_id}``): other
+    machines hold keys for the same agent, and disconnecting the plugin would
+    log every one of them out. Without an id there is nothing safe to revoke;
+    the unused key is pruned server-side once the agent fills up.
     """
-    if not str(principal_key or "").strip():
+    if not str(principal_key or "").strip() or not str(key_id or "").strip():
         return False
     status, _ = _control_plane_request(
-        f"/api/v1/integrations/plugins/{PLUGIN_KEY}",
+        f"/api/v1/integrations/plugins/{PLUGIN_KEY}/keys/{urllib.parse.quote(key_id, safe='')}",
         api_key=principal_key,
         method="DELETE",
         timeout=timeout,
     )
     if status != 200:
-        hook_log("plugin_disconnect_failed", {"status": status})
+        hook_log("plugin_key_revoke_failed", {"status": status, "key_id": key_id})
     return status == 200
+
+
+#: OpenAPI marker the server sets on the provision operation (cognee#6113):
+#: provisioning only ever adds a key and never revokes another, so any machine
+#: may provision. Servers without it rotate every key on provision; the plugin
+#: never provisions against them.
+ADDITIVE_KEYS_MARKER = "x-cognee-additive-plugin-keys"
+_PROVISION_OPERATION = "/api/v1/integrations/plugins/{plugin_key}/provision"
+_ADDITIVE_KEYS_CAPABILITY: dict[str, bool] = {}
+
+
+def additive_plugin_keys_supported(
+    *, principal_key: str, service_url: str = "", timeout: float = 10.0
+) -> bool:
+    """Does this server's provision route only ADD keys (never revoke others)?
+
+    Read from the marker on the provision operation in ``/openapi.json`` and
+    remembered per server for this process. Anything short of an explicit
+    ``true`` — an older server, an unreadable spec, a failed request — is
+    False, and the plugin does not provision.
+    """
+    base_url = _normalize_service_url(service_url or _local_api_url())
+    if base_url in _ADDITIVE_KEYS_CAPABILITY:
+        return _ADDITIVE_KEYS_CAPABILITY[base_url]
+    try:
+        spec = _json_http_request(
+            "/openapi.json",
+            method="GET",
+            api_key=principal_key or None,
+            base_url=base_url,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        hook_log("plugin_capability_probe_failed", {"error": str(exc)[:200]})
+        # Not cached: a transient failure must not keep this process from
+        # provisioning once the server answers again.
+        return False
+    operation = (
+        spec.get("paths", {}).get(_PROVISION_OPERATION, {}).get("post", {})
+        if isinstance(spec, dict)
+        else {}
+    )
+    supported = isinstance(operation, dict) and operation.get(ADDITIVE_KEYS_MARKER) is True
+    _ADDITIVE_KEYS_CAPABILITY[base_url] = supported
+    return supported
+
+
+def record_key_limit(service_url: str) -> None:
+    """Remember that the server refused this machine a key: the agent is full."""
+    _write_json_file(
+        _KEY_LIMIT_MARKER,
+        {
+            "base_url": _normalize_service_url(service_url),
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        },
+    )
+
+
+def clear_key_limit() -> None:
+    try:
+        _KEY_LIMIT_MARKER.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def key_limit_message() -> str:
+    """The user-facing warning while this machine runs on the personal key
+    because the plugin's agent is full; "" when it is not."""
+    marker = _load_json_file(_KEY_LIMIT_MARKER)
+    if not marker:
+        return ""
+    base_url = str(marker.get("base_url") or "") or "the Cognee server"
+    return (
+        f"Cognee: this machine is using your personal API key, not its own "
+        f"{PLUGIN_LABEL} key. {base_url} refused a new key because your "
+        f"{PLUGIN_LABEL} agent already holds the maximum number (one per machine, "
+        "all in use). Memory still works, but what this machine stores is attributed "
+        f"to you rather than to {PLUGIN_LABEL}. To give it its own key, revoke an old "
+        f"machine's key: {KEYS_COMMAND_HINT} lists them (most recently used first) and "
+        "revokes the one you choose. Then start a new session."
+    )
 
 
 def provision_plugin_agent_via_http(
@@ -4835,51 +5139,45 @@ def provision_plugin_agent_via_http(
     service_url: str = "",
     timeout: float = 20.0,
 ) -> tuple[str, dict]:
-    """Create this plugin's identity without rotating an existing key.
+    """Add a key for this plugin's agent, as the user principal.
 
-    Authenticate as the user principal and require the server's advertised
-    create_only contract before POSTing. OpenAPI is a capability declaration;
-    its enforcement is covered by the SDK's provisioning regression tests.
-    Unsupported/failed provisioning must fail closed in the caller.
+    Only against a server that advertises ``ADDITIVE_KEYS_MARKER``: there every
+    provision adds one key and revokes none, so each machine holds its own key
+    and provisioning is always safe. On any other server provisioning revokes
+    every other machine's key, so it is not attempted (``unsupported``).
+
+    Verdicts: ``provisioned`` (body: ``api_key``, ``agent_id``, ``key_id``,
+    ``created``), ``limit`` (the agent is full of keys in use — 409),
+    ``unsupported`` (no plugin routes, or a server that rotates keys) and
+    ``failed``. Anything but ``provisioned`` must fail closed in the caller.
     """
     if not str(principal_key or "").strip():
         return "failed", {}
+    base_url = service_url or _local_api_url()
+    if not additive_plugin_keys_supported(
+        principal_key=principal_key, service_url=base_url, timeout=timeout
+    ):
+        hook_log("plugin_provision_skipped", {"reason": "no_additive_keys"})
+        return "unsupported", {}
     try:
-        # Older servers ignore unknown query parameters and rotate keys. Verify
-        # the create-only contract BEFORE sending any provisioning request.
-        spec = _json_http_request(
-            "/openapi.json",
-            method="GET",
-            api_key=principal_key,
-            base_url=service_url or _local_api_url(),
-            timeout=timeout,
-        )
-        operation = (
-            spec.get("paths", {})
-            .get("/api/v1/integrations/plugins/{plugin_key}/provision", {})
-            .get("post", {})
-        )
-        if not any(
-            p.get("name") == "create_only" and p.get("in") == "query"
-            for p in operation.get("parameters", [])
-        ):
-            return "unsupported", {}
         result = _json_http_request(
-            f"/api/v1/integrations/plugins/{PLUGIN_KEY}/provision?create_only=true",
+            f"/api/v1/integrations/plugins/{PLUGIN_KEY}/provision",
             {},
             method="POST",
             timeout=timeout,
             api_key=principal_key,
-            base_url=service_url or _local_api_url(),
+            base_url=base_url,
         )
         reason = "not_an_object"
         if isinstance(result, dict):
             body = {
                 "api_key": str(result.get("api_key") or result.get("apiKey") or "").strip(),
                 "agent_id": str(result.get("agent_id") or result.get("agentId") or ""),
+                "key_id": str(result.get("key_id") or result.get("keyId") or ""),
+                # False when an existing agent got one more key.
                 "created": bool(result.get("created")),
             }
-            if not (body["api_key"] and body["created"]):
+            if not body["api_key"]:
                 reason = "incomplete"
             elif not body["agent_id"]:
                 # Shared memory wires the agent by id; without one the launch
@@ -4901,10 +5199,13 @@ def provision_plugin_agent_via_http(
         )
         return "failed", {}
     except urllib.error.HTTPError as exc:
-        # 404/405: the server predates plugin provisioning (or the route set
-        # differs) — a capability verdict, not a fault.
         if exc.code in (404, 405):
             return "unsupported", {}
+        if exc.code == 409:
+            # The agent holds the maximum number of keys and too few are stale
+            # to prune; an old machine's key must be revoked.
+            hook_log("plugin_provision_skipped", {"reason": "key_limit"})
+            return "limit", {}
         hook_log("plugin_provision_failed", {"status": exc.code, "error": str(exc)[:200]})
         return "failed", {}
     except Exception as exc:
@@ -4942,13 +5243,17 @@ def register_agent_via_http(
             payload["dataset_ids"] = ids
     if dataset_ids:
         # The canonical dataset under shared memory — bound by UUID so the
-        # connection registry points at the dataset actually written to.
+        # connection registry points at the dataset actually written to. Its
+        # name is dropped: the server resolves names only among datasets the
+        # CALLER owns (cognee >= 1.6.3), and the canonical dataset belongs to
+        # the parent, so registering the agent by name answers 403.
         payload["dataset_ids"] = list(
             dict.fromkeys(
                 [*payload.get("dataset_ids", [])]
                 + [str(x).strip() for x in dataset_ids if str(x).strip()]
             )
         )
+        payload.pop("dataset_names", None)
 
     try:
         result = _json_http_request(
@@ -4964,10 +5269,40 @@ def register_agent_via_http(
             # route is a capability verdict, not a failed session.
             hook_log("agent_lifecycle_unsupported", {"operation": "register", "status": status})
             return False, {"lifecycle_supported": False}
-        hook_log("agent_register_failed", {"error": str(exc)[:200], "status": status})
+        # A 403 that names a dataset refuses the DATASET (a name the server cannot
+        # find among the caller's own, or an id the caller cannot read), not the
+        # key: it must not read as a refused identity or an auth failure.
+        dataset_refused = status == 403 and _refuses_a_dataset(exc)
+        hook_log(
+            "agent_register_failed",
+            {"error": str(exc)[:200], "status": status, "dataset_refused": dataset_refused},
+        )
         # status_code lets SessionStart raise a classified HTTPError; auth_failed
         # lets it block a revoked plugin-agent key instead of failing outright.
-        return False, {"status_code": status, "auth_failed": status in (401, 403)}
+        return False, {
+            "status_code": status,
+            "auth_failed": status in (401, 403) and not dataset_refused,
+            "dataset_refused": dataset_refused,
+        }
+
+
+def _refuses_a_dataset(exc: Exception) -> bool:
+    """True when a register 403's body names a dataset the caller cannot use.
+
+    The server answers ``Dataset '<name>' not accessible.`` (cognee >= 1.6.3)
+    both for a dataset the caller may not read and for a name that does not
+    exist among the caller's own datasets yet.
+    """
+    try:
+        body = exc.read().decode("utf-8", "replace")  # type: ignore[attr-defined]
+    except Exception:
+        return False
+    try:
+        detail = json.loads(body).get("detail")
+    except Exception:
+        detail = body
+    text = str(detail or "")
+    return text.startswith("Dataset ") and "not accessible" in text
 
 
 def unregister_agent_via_http(
@@ -5005,19 +5340,23 @@ def recall_via_http(
     dataset_ids: list[str] | None = None,
     code_query: dict | None = None,
     timeout: float = 10.0,
+    auto_route: bool = False,
 ) -> list:
     payload = {
         "query": query,
-        "session_id": session_id,
         "top_k": top_k,
         "scope": scope,
         "only_context": only_context,
     }
+    # The server takes an empty session id as a session and rejects it: omit the key.
+    if session_id:
+        payload["session_id"] = session_id
     # Deterministic code-graph lane (cognee >= 1.5.3). Only meaningful when
     # the scope includes "code": the server rejects code_query without it.
     if code_query:
         payload["code_query"] = code_query
-    # Always scope to the plugin's dataset. Without it the server resolves EVERY
+    # Scope to the plugin's dataset unless auto recall routes a graph-only read
+    # (below). Without a dataset the server resolves EVERY
     # readable dataset and then reconciles against the session's binding, so the
     # graph scope depends on that binding existing: an unbound session with more
     # than one readable dataset is rejected as ambiguous rather than searched.
@@ -5042,9 +5381,26 @@ def recall_via_http(
     #      by name.
     fields, federated = recall_fields(write_dataset, scope)
     ids = [str(x).strip() for x in (dataset_ids or []) if str(x).strip()]
+    # Auto recall (``auto_route``, see auto_recall_active): a graph-only read
+    # with no session names no dataset, and the server routes it — shared
+    # memory's ids included, since the server can only route a request that
+    # names none. A federated read set, the code lane and a project-routed
+    # session keep their explicit scope.
+    routed = (
+        auto_route
+        and scope == ["graph"]
+        and not session_id
+        and not code_query
+        and not federated
+        and write_dataset == dataset
+        and not target.get("node_set")
+    )
     if federated:
         payload.update(fields)
         payload.pop("session_id", None)
+    elif routed:
+        # Kept so neither shared-memory ids nor the dataset are sent: the server routes it.
+        pass
     elif ids and write_dataset == dataset:
         # Shared-memory ids describe the primary dataset; a companion-routed
         # session is addressed by its routed name instead.
@@ -5299,7 +5655,7 @@ def drain_warmup_entries(
     ``deduped``). If the detail read fails, everything replays as before: a
     rare duplicate beats a lost turn.
     """
-    from _capture_policy import CapturePatternError, allow_tool, capture_enabled, redact
+    from _capture_policy import CapturePatternError, allow_tool, capture_enabled, sanitize
 
     if not capture_enabled():
         return 0, 0
@@ -5383,7 +5739,7 @@ def drain_warmup_entries(
                 ):
                     deduped += 1
                     continue
-                send_entry = redact(send_entry)
+                send_entry = sanitize(send_entry)
                 remember_entry_via_http(
                     dataset,
                     session_id,
@@ -5561,6 +5917,12 @@ def ensure_dataset_via_http(dataset: str) -> None:
             raise RuntimeError("Write permission for the selected dataset could not be verified")
         return
     if not dataset:
+        return
+    # Under shared memory the name has a canonical, parent-owned dataset that
+    # SessionStart already created and granted. The POST resolves a name only
+    # among the CALLER's datasets, so the agent posting it would fork an empty
+    # agent-owned copy of the same name: skip it, the improve goes by the id.
+    if dataset_id_for(dataset):
         return
     try:
         _json_http_request("/api/v1/datasets", {"name": dataset}, timeout=15.0)

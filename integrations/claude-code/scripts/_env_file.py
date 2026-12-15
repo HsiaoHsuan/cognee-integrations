@@ -93,6 +93,7 @@ _TEMPLATE = """\
 
 ## Optional:
 # COGNEE_PLUGIN_DATASET="agent_sessions"
+# COGNEE_PLUGIN_RECALL_MODE="auto"   # auto | pinned (recall only from the dataset above)
 """
 
 
@@ -148,6 +149,23 @@ def parse_env_file(path: Path) -> dict:
     return result
 
 
+# Plugin options (plugin.json userConfig) reach hooks as CLAUDE_PLUGIN_OPTION_<NAME>.
+# shortcut: skill scripts run through Bash get no options, so they still read
+# the env file; upgrade by relaying the option if that matters.
+_OPTION_VARS = {
+    "CLAUDE_PLUGIN_OPTION_COGNEE_BASE_URL": "COGNEE_BASE_URL",
+    "CLAUDE_PLUGIN_OPTION_COGNEE_API_KEY": "COGNEE_API_KEY",
+}
+
+
+def _apply_plugin_options() -> None:
+    """Options beat the env file but not a real export (setdefault)."""
+    for option, name in _OPTION_VARS.items():
+        value = os.environ.get(option, "").strip()
+        if value and name not in os.environ:
+            os.environ[name] = value
+
+
 _loaded = False
 # What this loader put into the environment (from the file, or the backend
 # switch), key to value: what a refresh may change again. A real export is
@@ -171,6 +189,7 @@ def load_env_file() -> None:
         return
     _loaded = True
 
+    _apply_plugin_options()
     try:
         path = env_file_path()
         if path.is_file():

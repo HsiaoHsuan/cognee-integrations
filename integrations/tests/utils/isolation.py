@@ -31,8 +31,12 @@ from .suites import Suite
 #: Module names the suites expose under their scripts dir. All carry import-time
 #: state (dir constants, env reads), so they are popped/reloaded together.
 ISOLATED_MODULES = (
+    "_api_key_guard",
     "config",
     "_plugin_common",
+    "_update_check",
+    "_state_sweep",
+    "_credits",
     "_cognee_client",
     "_env_file",
     "_logfiles",
@@ -45,6 +49,7 @@ ISOLATED_MODULES = (
     "_proc",
     "_recall_http",
     "_recall_text",
+    "_recall_prompt",
     "_injection_budget",
     "_injection_ledger",
     "_evidence",
@@ -54,6 +59,7 @@ ISOLATED_MODULES = (
     "_context_cache",
     "_remember_http",
     "_code_graph",
+    "_coding_memory",
     "_observer",
     "_distill",
     "cognee_plugin",

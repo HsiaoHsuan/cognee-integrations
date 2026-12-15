@@ -28,6 +28,7 @@ from _plugin_common import (
     hook_log,
     http_api_ready,
     load_resolved,
+    resolve_host_key_outside_hook,
     resolve_session_key_from_payload,
     resolved_http_endpoint_auth,
     run_session_improve_detailed,
@@ -413,10 +414,37 @@ async def _sync(
                     )
 
 
+def _payload_keys(payload_raw: str) -> list:
+    try:
+        payload = json.loads(payload_raw) if payload_raw.strip() else {}
+    except json.JSONDecodeError:
+        return []
+    return sorted(str(key) for key in payload)[:20] if isinstance(payload, dict) else []
+
+
+def _coding_flush(payload_raw: str) -> None:
+    """Coding memory (SDK-1336): queue what the last Stop did not send.
+
+    Only queues (file I/O): the final sync below drains the queue before its
+    improve, so the session's last request is in the improve that ends it.
+    """
+    try:
+        import _coding_memory
+
+        if not _coding_memory.enabled():
+            return
+        payload = json.loads(payload_raw)
+        if isinstance(payload, dict):
+            _coding_memory.capture(payload, final=True)
+    except Exception as exc:
+        hook_log("coding_session_end_flush_failed", {"error": str(exc)[:200]})
+
+
 def main():
     detached_final = _DETACHED_ARG in sys.argv
     forced_session_end = _SESSION_END_ARG in sys.argv
     payload_raw = "" if detached_final else sys.stdin.read()
+    session_key_candidate = ""
     if not detached_final and payload_raw.strip():
         try:
             payload = json.loads(payload_raw)
@@ -426,6 +454,15 @@ def main():
         if session_key_candidate:
             set_session_key(session_key_candidate)
         hook_log("sync_session_key", {"source": session_key_source, "value": session_key_candidate})
+    if not detached_final and not session_key_candidate:
+        # A shell invocation (`cognee-forget.sh sync`) has no hook payload. Find
+        # the launch the way the dataset switch does (COGNEE_SESSION_KEY first,
+        # then what the host's shell offers: session export, pid, cwd), so the
+        # sync targets the live session instead of minting a fresh, empty one.
+        host_key, host_key_source = resolve_host_key_outside_hook()
+        if host_key:
+            set_session_key(host_key)
+            hook_log("sync_session_key", {"source": host_key_source, "value": host_key})
     is_session_end = forced_session_end or _is_session_end_payload(payload_raw)
     hook_log(
         "sync_payload",
@@ -433,9 +470,13 @@ def main():
             "is_session_end": is_session_end,
             "detached_final": detached_final,
             "forced_session_end": forced_session_end,
-            "payload_preview": payload_raw[:200],
+            # Names and size only: a payload may carry prompt text.
+            "payload_keys": _payload_keys(payload_raw),
+            "payload_bytes": len(payload_raw.encode("utf-8", "replace")),
         },
     )
+    if is_session_end and not detached_final and payload_raw.strip():
+        _coding_flush(payload_raw)
 
     if detached_final:
         delay_raw = os.environ.get("COGNEE_SYNC_START_DELAY", "")

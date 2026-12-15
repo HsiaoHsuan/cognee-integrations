@@ -12,7 +12,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import socket
 import ssl
 import subprocess
@@ -28,6 +27,8 @@ from pathlib import Path
 from typing import Optional
 
 import _proc
+from _api_key_guard import is_cognee_cloud_url  # noqa: F401 (re-exported)
+from _api_key_guard import urlopen as guarded_urlopen
 from _dataset_access import dataset_id as parse_dataset_id
 from _dataset_access import recall_fields, write_fields
 from _env_file import load_env_file
@@ -52,7 +53,7 @@ _COUNTER_FILE = _PLUGIN_DIR / "counter.json"
 _ACTIVITY_FILE = _PLUGIN_DIR / "activity.ts"
 _ACTIVITY_LOG = _PLUGIN_DIR / "activity.log"
 _SAVE_COUNTER = _PLUGIN_DIR / "save_counter.json"
-#: Whether credit tags and the resume notice are on when
+#: Whether credit marks and the resume notice are on when
 #: ``COGNEE_PLUGIN_CITE_MEMORY`` is unset (SDK-1071).
 CITE_MEMORY_DEFAULT = True
 _SERVER_READY_MARKER = _SHARED_PLUGIN_ROOT / "server-ready.json"
@@ -87,6 +88,14 @@ _AGENT_KEY_CACHE = _PLUGIN_DIR / "agent_key.json"
 # session start / watcher refresh only issues the calls that are still missing.
 AGENT_ROLE_NAME = "cognee-agent"
 _SHARED_MEMORY_MARKER = _PLUGIN_DIR / "shared_memory.json"
+#: Written when the server refused this machine a key because the plugin's
+#: agent is full (409); SessionStart warns from it until the machine gets its
+#: own key again.
+_KEY_LIMIT_MARKER = _PLUGIN_DIR / "key_limit.json"
+#: How the plugin is named in user-facing messages.
+#: How a user invokes the key management command (``plugin-keys.py``) here.
+KEYS_COMMAND_HINT = "/cognee-memory:cognee-keys"
+PLUGIN_LABEL = "Claude Code"
 # Host-session-id -> generated Cognee session-id map. The host (Claude/Codex)
 # session id is used ONLY as a local correlation key so every hook process of a
 # single launch resolves the SAME Cognee session id; it is never sent to Cognee
@@ -178,6 +187,17 @@ def apply_cognee_env() -> None:
     os.environ.setdefault("DATA_ROOT_DIRECTORY", str(_COGNEE_DATA_DIR))
     os.environ.setdefault("CACHE_ROOT_DIRECTORY", str(_COGNEE_CACHE_DIR))
     os.environ.setdefault("CACHING", "true")
+    if os.environ.get("COGNEE_CODING_MEMORY", "").strip().lower() in ("1", "true", "yes", "on"):
+        # Coding memory (SDK-1336) runs the server's coding distillation, which
+        # learns from whole requests at improve time: no per-trace feedback, one
+        # project node set per repository so state lessons stay per project.
+        # setdefault: an explicit setting still wins. DISTILLATION_MODE and
+        # AUTO_FEEDBACK are server settings, so they only reach a server this
+        # plugin starts; COGNEE_PROJECT_NODE_SET is a plugin setting, applied in
+        # every hook (it tags this plugin's own writes).
+        os.environ.setdefault("DISTILLATION_MODE", "coding")
+        os.environ.setdefault("AUTO_FEEDBACK", "false")
+        os.environ.setdefault("COGNEE_PROJECT_NODE_SET", "auto")
     os.environ.setdefault("AUTO_FEEDBACK", "true")
     os.environ.setdefault("LLM_INSTRUCTOR_MODE", "json_schema_mode")
 
@@ -447,7 +467,20 @@ def resolve_active_dataset(host_key: str = "") -> str:
         ds = str(rec.get("dataset") or "").strip()
         if ds:
             return ds
-    return str(os.environ.get("COGNEE_PLUGIN_DATASET", "") or "").strip() or _DEFAULT_DATASET_NAME
+    return configured_dataset_name(os.environ.get("COGNEE_PLUGIN_DATASET", ""))
+
+
+def configured_dataset_name(value: object) -> str:
+    """A dataset name from the env or config, or the default when it is unset.
+
+    "auto" is reserved (``switch-dataset.py auto`` sets the recall mode), so a
+    configured "auto" means the default dataset. The recall mode is
+    COGNEE_PLUGIN_RECALL_MODE's business, not this name's.
+    """
+    name = str(value or "").strip()
+    if not name or name.lower() == "auto":
+        return _DEFAULT_DATASET_NAME
+    return name
 
 
 def resolve_active_dataset_ids(host_key: str = "") -> tuple[str, list[str]]:
@@ -579,6 +612,8 @@ def shell_runtime_overrides(service_url: str = "", host_key: str = "") -> dict:
         "dataset_id": write_id,
         "dataset_ids": ",".join(read_ids),
         "api_key": active_agent_key(service_url),
+        # "1" when graph recall names no dataset (auto, routed server-side).
+        "recall_auto": "1" if auto_recall_active(host_key) else "",
     }
 
 
@@ -653,6 +688,7 @@ def switch_launch_record(
     conn_uuid: str,
     dataset_id: str = "",
     dataset_ids: list[str] | None = None,
+    picked_id: str = "",
 ) -> dict:
     """Atomically point the launch at a new (session, dataset, connection).
 
@@ -680,6 +716,7 @@ def switch_launch_record(
             conn_uuid=conn_uuid,
             dataset_id=dataset_id,
             dataset_ids=dataset_ids,
+            picked_id=picked_id,
         )
 
 
@@ -691,6 +728,7 @@ def _switch_launch_record_locked(
     conn_uuid: str,
     dataset_id: str,
     dataset_ids: list[str] | None,
+    picked_id: str = "",
 ) -> dict:
     rec = _read_map_record(host_key)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -712,9 +750,15 @@ def _switch_launch_record_locked(
             # write to the new name would otherwise land in the previous dataset.
             "dataset_id": str(dataset_id or "").strip(),
             "dataset_ids": [str(x).strip() for x in (dataset_ids or []) if str(x).strip()],
+            # The dataset the person picked by id, kept as the write target by
+            # the periodic refresh (which re-resolves by name; see
+            # refresh_shared_memory). Empty when picked by name.
+            "dataset_picked_id": str(picked_id or "").strip(),
             "conn_uuid": str(conn_uuid),
             "switched_at": now,
             "touched": touched,
+            # Picking a dataset restricts recall to it (see recall_is_pinned).
+            "recall_pinned": True,
         }
     )
     merged.setdefault("created_at", now)
@@ -736,6 +780,119 @@ def _switch_launch_record_locked(
         },
     )
     return _read_map_record(host_key) or merged
+
+
+# ── Recall mode: auto (dataset routing) or pinned ─────────────────────────
+#
+# Saves always go to the launch's ONE dataset (a Cognee session never spans
+# two), but graph recall defaults to "auto": it names no dataset, so a cognee
+# 1.6.6 server routes the query to the readable dataset(s) most likely to hold
+# the answer (SDK-1317); an older server searches every readable dataset.
+# COGNEE_PLUGIN_RECALL_MODE (auto | pinned, exported or in ~/.cognee/.env)
+# sets the mode a session starts in; auto by default. The session's own choice
+# wins over it: picking or switching to a dataset (``switch-dataset.py <name>``
+# or ``pin``) pins recall to the active dataset, ``switch-dataset.py auto``
+# unpins. An explicit read set (COGNEE_PLUGIN_READ_DATASET_IDS) always scopes
+# recall. COGNEE_PLUGIN_DATASET only names the dataset saves go to; it says
+# nothing about the recall mode.
+
+# Why recall is restricted rather than auto (``recall_mode``'s reason).
+RECALL_PIN_PICKED = "dataset_picked"  # this launch pinned recall or switched dataset
+RECALL_PIN_CONFIGURED = "configured_pin"  # COGNEE_PLUGIN_RECALL_MODE=pinned
+RECALL_PIN_READ_SET = "read_dataset_ids"  # COGNEE_PLUGIN_READ_DATASET_IDS is an explicit scope
+
+RECALL_MODES = ("auto", "pinned")
+_recall_mode_invalid_logged = False
+
+
+def configured_recall_mode() -> str:
+    """COGNEE_PLUGIN_RECALL_MODE: ``"auto"`` (the default) or ``"pinned"``.
+
+    Read from the environment, which holds ~/.cognee/.env too (loaded at import).
+    Case and surrounding whitespace are ignored. An unknown value means auto,
+    logged once per process (``recall_mode_invalid``).
+    """
+    global _recall_mode_invalid_logged
+    raw = os.environ.get("COGNEE_PLUGIN_RECALL_MODE", "")
+    value = raw.strip().lower()
+    if value in RECALL_MODES:
+        return value
+    if value and not _recall_mode_invalid_logged:
+        _recall_mode_invalid_logged = True
+        hook_log("recall_mode_invalid", {"value": raw[:100]})
+    return "auto"
+
+
+def recall_pin_reason(host_key: str = "") -> str:
+    """Why recall is pinned to the launch's dataset, or "" when it is not.
+
+    Precedence: the launch record's own ``recall_pinned`` wins either way —
+    picking or pinning a dataset writes True, ``switch-dataset.py auto`` writes
+    False (and so lifts a configured pin for that launch). A record written
+    before recall modes existed has no ``recall_pinned``; a switch on it
+    (``switched_at``) was an explicit pick, so it stays pinned. Otherwise the
+    configured mode applies (``configured_recall_mode``).
+    """
+    host_key = _sanitize_session_key(host_key) or get_session_key()
+    rec = _read_map_record(host_key) if host_key else {}
+    if "recall_pinned" in rec:
+        return RECALL_PIN_PICKED if rec.get("recall_pinned") is True else ""
+    if rec.get("switched_at"):
+        return RECALL_PIN_PICKED
+    if configured_recall_mode() == "pinned":
+        return RECALL_PIN_CONFIGURED
+    return ""
+
+
+def recall_is_pinned(host_key: str = "") -> bool:
+    """True when recall is restricted to the launch's dataset (see ``recall_pin_reason``)."""
+    return bool(recall_pin_reason(host_key))
+
+
+def set_recall_pinned(host_key: str, pinned: bool) -> dict:
+    """Pin or unpin recall to the launch's dataset; returns the record on disk."""
+    host_key = _sanitize_session_key(host_key) or get_session_key()
+    if not host_key:
+        raise ValueError("set_recall_pinned: no host session key")
+    from _file_lock import file_lock
+
+    # The switch lock: a concurrent switch rewrites the same record.
+    lock_path = _session_map_path(host_key).with_suffix(".switch.lock")
+    with file_lock(lock_path, timeout=_float_env("COGNEE_SWITCH_LOCK_TIMEOUT", 5.0)) as held:
+        if not held:
+            raise RuntimeError("Another dataset switch is in progress for this launch")
+        rec = _read_map_record(host_key)
+        if not rec:
+            raise RuntimeError("set_recall_pinned: launch record not found")
+        merged = {**rec, "recall_pinned": bool(pinned)}
+        _write_map_record(host_key, merged)
+    hook_log("recall_mode_set", {"host_key": host_key, "pinned": bool(pinned)})
+    return _read_map_record(host_key) or merged
+
+
+def recall_mode(host_key: str = "") -> tuple[str, str]:
+    """The recall mode in effect: ``("auto", "")`` or ``("pinned", <reason>)``.
+
+    ``reason`` is one of the ``RECALL_PIN_*`` values. Reads only local state
+    (the launch record and the environment): auto recall needs no server probe.
+    """
+    # The user's own federated read set is an explicit scope, and the recall
+    # request sends it over any pin (recall_fields), so it is checked first.
+    if os.environ.get("COGNEE_PLUGIN_READ_DATASET_IDS", "").strip():
+        return "pinned", RECALL_PIN_READ_SET
+    reason = recall_pin_reason(host_key)
+    if reason:
+        return "pinned", reason
+    return "auto", ""
+
+
+def auto_recall_active(host_key: str = "") -> bool:
+    """True when graph recall should name no dataset and let the server route it.
+
+    Also the recall mode every surface reports: when this is False, recall
+    reads one dataset (or the user's read set), so it is shown as restricted.
+    """
+    return recall_mode(host_key)[0] == "auto"
 
 
 def resolve_host_key_outside_hook(cwd: str = "") -> tuple[str, str]:
@@ -855,16 +1012,84 @@ def list_readable_datasets(*, timeout: float = 15.0) -> list[dict]:
     return rows
 
 
+def _principal_write_dataset_ids(
+    principal_id: str,
+    *,
+    api_key=None,
+    service_url: str = "",
+    timeout: float,
+    tolerate_forbidden: bool = False,
+) -> set[str] | None:
+    """Ids of the datasets ``principal_id`` holds a direct write grant on.
+
+    None when the server has no permissions route (404/405). Any other
+    rejection propagates — a denied permission query must never downgrade to
+    an ownership guess — except a 403 on a query the caller may legitimately
+    be refused (``tolerate_forbidden``: the shared role, after the agent left
+    it), which is an empty answer: those grants simply do not reach the caller.
+    """
+    try:
+        allowed = _json_http_request(
+            f"/api/v1/permissions/principals/{urllib.parse.quote(principal_id, safe='')}/datasets"
+            "?permission_name=write",
+            method="GET",
+            timeout=timeout,
+            api_key=api_key,
+            base_url=service_url or _local_api_url(),
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 405):
+            return None
+        if exc.code == 403 and tolerate_forbidden:
+            return set()
+        raise
+    if not isinstance(allowed, list):
+        return set()
+    return {str(row.get("id")) for row in allowed if isinstance(row, dict)}
+
+
+def effective_write_dataset_ids(
+    user_id: str, *, api_key=None, service_url: str = "", timeout: float = 15.0
+) -> set[str] | None:
+    """Every dataset id the identity can write: direct, role and tenant grants.
+
+    ``GET /permissions/principals/{user}/datasets`` lists a user's DIRECT write
+    grants only; a grant held through a role — shared agent memory's
+    ``cognee-agent`` role on the parent user's datasets — or through the tenant
+    (a dataset shared tenant-wide) does not appear there. The server lets a
+    member ask about its own role and its own tenant, so under a live shared
+    marker both are fetched and unioned in. None when the server has no
+    permissions route at all.
+    """
+    writable = _principal_write_dataset_ids(
+        user_id, api_key=api_key, service_url=service_url, timeout=timeout
+    )
+    if writable is None:
+        return None
+    shared = load_shared_memory_marker(service_url)
+    if not (shared_memory_enabled() and shared.get("mode") == "shared"):
+        return writable
+    for principal_id in (shared.get("role_id"), shared.get("tenant_id")):
+        if not principal_id:
+            continue
+        granted = _principal_write_dataset_ids(
+            str(principal_id),
+            api_key=api_key,
+            service_url=service_url,
+            timeout=timeout,
+            tolerate_forbidden=True,
+        )
+        writable = writable | (granted or set())
+    return writable
+
+
 def list_writable_datasets(user_id: str = "", *, timeout: float = 15.0) -> dict:
     """Use effective permissions. Ownership cannot prove absence of write access.
 
-    ``GET /permissions/principals/{user}/datasets?permission_name=write`` lists
-    the caller's DIRECT write grants. A grant held through a role — shared agent
-    memory's ``cognee-agent`` role on the parent user's datasets — does not
-    appear there, so under a live shared-memory marker the parent's datasets
-    count as writable too. Without the permissions route (older server) the
-    owner match is the only evidence, and ``writable`` stays None when even that
-    cannot be judged. Returns::
+    Writable is what the server grants the identity directly plus through the
+    shared-memory role (see ``effective_write_dataset_ids``). Without the
+    permissions route (older server) the owner match is the only evidence, and
+    ``writable`` stays None when even that cannot be judged. Returns::
 
         {"datasets": [{"name", "id", "owner_id", "writable": True|None}],
          "readonly": [names], "readonly_ids": [ids], "hidden_readonly": N,
@@ -898,40 +1123,15 @@ def list_writable_datasets(user_id: str = "", *, timeout: float = 15.0) -> dict:
             user_id = str(me.get("id") or "") if isinstance(me, dict) else ""
         except urllib.error.HTTPError as exc:
             hook_log("users_me_lookup_failed", {"status": exc.code, "where": "list_datasets"})
-    writable_ids = None
-    if user_id:
-        try:
-            allowed = _json_http_request(
-                f"/api/v1/permissions/principals/{urllib.parse.quote(user_id, safe='')}/datasets"
-                "?permission_name=write",
-                method="GET",
-                timeout=timeout,
-            )
-            if isinstance(allowed, list):
-                writable_ids = {str(row.get("id")) for row in allowed}
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (404, 405):
-                raise
-    shared_parent = ""
-    role_granted: dict = {}
-    shared = load_shared_memory_marker()
-    if shared_memory_enabled() and shared.get("mode") == "shared":
-        shared_parent = str(shared.get("parent_user_id") or "")
-        role_granted = shared.get("granted") if isinstance(shared.get("granted"), dict) else {}
+    writable_ids = effective_write_dataset_ids(user_id, timeout=timeout) if user_id else None
     rows = []
     for item in items:
         owner = item["owner_id"]
         ident = item["id"]
-        # Writable through the shared role only once the grant is confirmed —
-        # a transient failure leaves a parent-owned dataset ungranted until the
-        # next refresh, and it must not be offered as writable meanwhile.
-        via_role = (
-            bool(shared_parent) and owner == shared_parent and role_granted.get(ident) == "ok"
-        )
         if writable_ids is not None:
-            writable = ident in writable_ids or via_role
+            writable = ident in writable_ids
         else:
-            writable = True if owner and (owner == user_id or via_role) else None
+            writable = True if owner and owner == user_id else None
         rows.append({**item, "writable": writable})
     return {
         "user_id": user_id,
@@ -943,108 +1143,14 @@ def list_writable_datasets(user_id: str = "", *, timeout: float = 15.0) -> dict:
     }
 
 
-# ── readable-datasets cache (cross-dataset search hint) ─────────────────────
-# The prompt hook offers the other readable datasets when the active one's
-# graph returns nothing. It runs on the keystroke->answer path, so the listing
-# comes from this per-plugin cache and is refreshed over the network only when
-# stale, inside what is left of the recall budget.
-
-_READABLE_DATASETS_CACHE = _PLUGIN_DIR / "readable-datasets.json"
-_READABLE_DATASETS_TTL_DEFAULT = 300.0
-# After a refresh fails (timeout, unreachable), no retry before this many
-# seconds (COGNEE_DATASETS_CACHE_RETRY). Without it a stale cache on a slow
-# server was re-fetched on every eligible prompt, each paying the full
-# listing timeout for a hint that is decoration.
-_READABLE_DATASETS_RETRY_DEFAULT = 120.0
-
-
 def cross_dataset_search_command() -> str:
-    """The one-off graph search on another dataset, as the hint and the lister
-    spell it for the model: ``cognee-search.sh "<query>" 10 --graph --dataset-id <id>``."""
+    """The one-off graph search on another dataset, as the lister spells it
+    for the model: ``cognee-search.sh "<query>" 10 --graph --dataset-id <id>``."""
     script = Path(__file__).resolve().parent / "cognee-search.sh"
     # Quoted: the plugin root follows the host's config home, and the managed
     # defaults contain a space (topoteretes/cognee#5154), so a bare path would
     # hand the model a command that word-splits.
     return f'"{script}" "<query>" 10 --graph --dataset-id <id>'
-
-
-def _readable_datasets_cache_key(service_url: str, api_key: str) -> str:
-    """Server URL + key fingerprint: a listing fetched for another server or
-    identity is never served (the read set is per principal)."""
-    base = _normalize_service_url(service_url) or str(service_url or "").rstrip("/")
-    return hashlib.sha256((base + "\n" + str(api_key or "")).encode("utf-8")).hexdigest()
-
-
-def cached_readable_datasets(
-    *,
-    service_url: str = "",
-    max_age: float | None = None,
-    refresh: bool = True,
-    timeout: float = 2.0,
-) -> list[dict]:
-    """The readable-datasets rows from the cache, refreshed when stale.
-
-    A listing younger than ``max_age`` seconds (``COGNEE_DATASETS_CACHE_TTL``,
-    default 300) is served as-is. Otherwise, when ``refresh`` is allowed, one
-    bounded ``list_readable_datasets`` call rewrites the cache; a refresh that
-    fails falls back to the stale rows rather than to nothing, and records the
-    failure so the next ``COGNEE_DATASETS_CACHE_RETRY`` seconds (default 120)
-    serve the stale rows without another attempt — on a loaded server every
-    eligible prompt used to re-pay the listing timeout. Never raises: the hint
-    is decoration on the recall path.
-    """
-    service_url = service_url or _local_api_url()
-    key = _readable_datasets_cache_key(service_url, _api_key())
-    if max_age is None:
-        max_age = _float_env("COGNEE_DATASETS_CACHE_TTL", _READABLE_DATASETS_TTL_DEFAULT)
-    cached = _load_json_file(_READABLE_DATASETS_CACHE)
-    rows = cached.get("datasets") if isinstance(cached, dict) else None
-    same_identity = isinstance(cached, dict) and str(cached.get("key") or "") == key
-    if not (same_identity and isinstance(rows, list)):
-        rows = None
-    if rows is not None:
-        try:
-            age = time.time() - float(cached.get("fetched_at") or 0)
-        except (TypeError, ValueError):
-            age = float("inf")
-        if 0 <= age <= max_age:
-            return rows
-    if not refresh:
-        return rows or []
-    # Backoff: a recent failed refresh for this same server/identity means the
-    # stale rows (or nothing) are the answer for now, not another timeout.
-    if same_identity:
-        retry_after = _float_env("COGNEE_DATASETS_CACHE_RETRY", _READABLE_DATASETS_RETRY_DEFAULT)
-        try:
-            since_failure = time.time() - float(cached.get("failed_at") or 0)
-        except (TypeError, ValueError):
-            since_failure = float("inf")
-        if 0 <= since_failure < retry_after:
-            hook_log(
-                "readable_datasets_refresh_deferred",
-                {"retry_in": round(retry_after - since_failure, 1)},
-            )
-            return rows or []
-    try:
-        fresh = list_readable_datasets(timeout=timeout)
-    except Exception as exc:
-        hook_log("readable_datasets_refresh_failed", {"error": str(exc)[:200]})
-        fetched_at = cached.get("fetched_at") if same_identity else 0
-        _write_json_file(
-            _READABLE_DATASETS_CACHE,
-            {
-                "key": key,
-                "fetched_at": fetched_at or 0,
-                "datasets": rows or [],
-                "failed_at": time.time(),
-            },
-        )
-        return rows or []
-    _write_json_file(
-        _READABLE_DATASETS_CACHE,
-        {"key": key, "fetched_at": time.time(), "datasets": fresh},
-    )
-    return fresh
 
 
 def other_readable_datasets(rows: list, active_dataset: str = "", active_ids=()) -> list[dict]:
@@ -2031,6 +2137,9 @@ def record_improve_success(
             {
                 "session_id": session_id,
                 "dataset": dataset,
+                # The dataset the conversation was saved to: a later failed
+                # attempt overwrites ``dataset`` but keeps this (sync_notice).
+                "improved_dataset": dataset,
                 "last_improved_at": time.time(),
                 "turn_count_at_improve": (
                     read_turn_count(session_id) if turn_count is None else turn_count
@@ -2214,6 +2323,28 @@ def phase_begin(phase: str, detail: str = "", session_key: Optional[str] = None)
         hook_log("phase_begin_failed", {"phase": phase, "error": str(exc)[:200]})
 
 
+def phase_touch(phase: str, session_key: Optional[str] = None) -> None:
+    """Refresh ``updated_at`` on a running ``phase`` so it never reads as dead.
+
+    The status surfaces treat an active phase older than
+    ``_PHASE_STALE_SECONDS`` as a hook that died and fall back to the last
+    result. A server boot legitimately runs for minutes; the bootstrap worker
+    touches ``setting_up`` while it waits. A no-op when another phase owns the
+    slot, or none does.
+    """
+    try:
+        path = _phase_path(session_key)
+        state = _read_phase(path)
+        current = state.get("active") if isinstance(state.get("active"), dict) else None
+        if not current or current.get("phase") != phase:
+            return
+        current["updated_at"] = time.time()
+        state["active"] = current
+        _write_json_file(path, state)
+    except Exception as exc:
+        hook_log("phase_touch_failed", {"phase": phase, "error": str(exc)[:200]})
+
+
 def phase_end(
     phase: str,
     count: Optional[int] = None,
@@ -2336,7 +2467,12 @@ def load_cached_agent_id(service_url: str = "") -> str:
 
 
 def save_cached_agent_key(
-    service_url: str, key: str, agent_id: str = "", *, principal_key: str = ""
+    service_url: str,
+    key: str,
+    agent_id: str = "",
+    *,
+    principal_key: str = "",
+    key_id: str = "",
 ) -> None:
     if not str(key or "").strip():
         return
@@ -2345,6 +2481,9 @@ def save_cached_agent_key(
             "base_url": _normalize_service_url(service_url),
             "api_key": str(key).strip(),
             "agent_id": str(agent_id or ""),
+            # The server-side id of this machine's key (additive servers): what a
+            # revert revokes, so no other machine's key is touched.
+            "key_id": str(key_id or ""),
             "plugin_key": PLUGIN_KEY,
             "principal_fingerprint": _principal_fingerprint(principal_key),
             "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -2514,7 +2653,7 @@ def user_me_via_http(api_key: str) -> dict:
 def list_datasets_via_http(api_key: str, *, timeout: float = 15.0) -> list[dict]:
     """Every dataset the key can READ: ``[{"id", "name", "owner_id", "created_at"}]``."""
     status, body = _control_plane_request(
-        "/api/v1/datasets", api_key=api_key, method="GET", timeout=timeout
+        datasets_path(), api_key=api_key, method="GET", timeout=timeout
     )
     if status != 200 or not isinstance(body, list):
         return []
@@ -2695,9 +2834,25 @@ def _grant_role_on_datasets(
     fail the batch). Outcomes are memoised in ``marker["granted"]``:
     ``"ok"`` never retried, a denial retried hourly and logged when it is
     new. Returns the ids the role holds read+write on."""
-    granted = marker.setdefault("granted", {})
+    return _grant_permissions(
+        principal_key, role_id, dataset_ids, marker, "granted", ("read", "write")
+    )
+
+
+def _grant_permissions(
+    principal_key: str,
+    principal_id: str,
+    dataset_ids: list[str],
+    marker: dict,
+    memo_key: str,
+    permissions: tuple,
+) -> set[str]:
+    """Grant ``permissions`` to ``principal_id`` on each dataset, memoised in
+    ``marker[memo_key]`` (see ``_grant_role_on_datasets``). Returns the ids it
+    holds all of them on."""
+    granted = marker.setdefault(memo_key, {})
     if not isinstance(granted, dict):
-        granted = marker["granted"] = {}
+        granted = marker[memo_key] = {}
     now = time.time()
     for dataset_id in dataset_ids:
         prior = granted.get(dataset_id)
@@ -2708,9 +2863,9 @@ def _grant_role_on_datasets(
         ):
             continue
         outcome = "ok"
-        for permission in ("read", "write"):
+        for permission in permissions:
             status, _ = _control_plane_request(
-                f"/api/v1/permissions/datasets/{role_id}?permission_name={permission}",
+                f"/api/v1/permissions/datasets/{principal_id}?permission_name={permission}",
                 [dataset_id],
                 api_key=principal_key,
             )
@@ -2733,6 +2888,28 @@ def _grant_role_on_datasets(
             continue
         granted[dataset_id] = outcome
     return {dataset_id for dataset_id, outcome in granted.items() if outcome == "ok"}
+
+
+def _grant_agent_delete(principal_key: str, agent_id: str, dataset_id: str, marker: dict) -> None:
+    """Give the coding plugin's own agent ``delete`` on the dataset it writes to.
+
+    Coding memory only (``COGNEE_CODING_MEMORY``): the coding distillation
+    replaces a lesson by deleting the older one with its state key, and refuses
+    to run without delete next to write. The grant goes to this agent, not the
+    shared role, so sibling agents gain nothing, and only on the launch's write
+    target. Memoised in ``marker["delete_granted"]`` like the role's grants: "ok"
+    is never retried, a denial is retried hourly. Turning coding mode off does
+    not revoke it.
+    """
+    if not (agent_id and dataset_id):
+        return
+    try:
+        from config import coding_memory_enabled  # type: ignore
+    except Exception:
+        return
+    if not coding_memory_enabled():
+        return
+    _grant_permissions(principal_key, agent_id, [dataset_id], marker, "delete_granted", ("delete",))
 
 
 def _pick_canonical(rows: list[dict], parent_id: str) -> dict:
@@ -2885,6 +3062,20 @@ def ensure_shared_memory(
     # write target nor part of the recall set (one unreadable id would fail the
     # whole recall). With no eligible copy the parent creates its own.
     write_id, read_ids = "", []
+    picked_id = ""
+    by_id = next((row for row in datasets if row["id"] == dataset), None) if dataset else None
+    if by_id is not None:
+        # A dataset picked by its id (the switch addresses another principal's
+        # dataset that way) resolves as that row, never as a name: matched by
+        # name, the id would create — or land in — a dataset NAMED after it.
+        # It also stays the write target: re-picked among its same-named
+        # datasets, the parent's own copy would win and the saves would land
+        # there instead of in the dataset the person chose. A row the shared
+        # role cannot hold keeps no canonical id, so the caller addresses it by
+        # that id.
+        eligible_row = by_id["owner_id"] == parent_id or by_id["id"] in role_holds
+        dataset = by_id["name"] if eligible_row else ""
+        picked_id = by_id["id"] if eligible_row else ""
     if dataset:
         same_name = [row for row in datasets if row["name"] == dataset]
         eligible = [
@@ -2910,16 +3101,20 @@ def ensure_shared_memory(
             role_holds |= _grant_role_on_datasets(principal_key, role_id, [created["id"]], marker)
             eligible = [created]
         if eligible:
-            write_id = _pick_canonical(eligible, parent_id)["id"]
+            # The canonical map records what the NAME resolves to: a dataset
+            # picked by id is written to without becoming the name's copy.
+            name_id = _pick_canonical(eligible, parent_id)["id"]
+            write_id = picked_id or name_id
             canonical = marker.setdefault("canonical", {})
             if isinstance(canonical, dict):
-                canonical[dataset] = write_id
+                canonical[dataset] = name_id
             read_ids = [write_id] + [
                 row["id"]
                 for row in same_name
                 if row["id"] != write_id
                 and (row["id"] in role_holds or row["owner_id"] == agent_id)
             ]
+    _grant_agent_delete(principal_key, agent_id, write_id, marker)
     _save_shared_memory_marker(marker)
     return {
         "mode": "shared",
@@ -2980,11 +3175,17 @@ def refresh_shared_memory(host_key: str = "") -> bool:
     shared = resolve_shared_dataset(dataset)
     if shared["mode"] != "shared" or not shared["dataset_id"]:
         return False
+    write_id, read_ids = shared["dataset_id"], list(shared["dataset_ids"])
+    # A dataset the person picked by id stays the write target while it is
+    # still one of the name's readable datasets: resolved by name alone, a
+    # same-named dataset the parent owns would take the saves over.
+    picked = str(_read_map_record(host_key).get("dataset_picked_id") or "").strip()
+    if picked and picked != write_id and picked in read_ids:
+        write_id = picked
+        read_ids = [picked] + [x for x in read_ids if x != picked]
     # ``dataset=`` pins the ids to the dataset they were resolved for: a switch
     # that completed during the resolution above leaves the record untouched.
-    return set_launch_dataset_ids(
-        host_key, shared["dataset_id"], shared["dataset_ids"], dataset=dataset
-    )
+    return set_launch_dataset_ids(host_key, write_id, read_ids, dataset=dataset)
 
 
 def plugin_identity_mode(config: dict | None = None) -> str:
@@ -3166,9 +3367,7 @@ def probe_health(service_url: str = "", timeout: float = 1.0) -> str:
     if not base:
         return UNKNOWN
     try:
-        with urllib.request.urlopen(
-            f"{base}/health", timeout=timeout, context=_https_context()
-        ) as resp:
+        with guarded_urlopen(f"{base}/health", timeout=timeout, context=_https_context()) as resp:
             return "ready" if resp.status == 200 else UNKNOWN
     except Exception as exc:
         verdict = classify_transport_exception(exc)
@@ -3230,13 +3429,19 @@ def _server_pidfile(port: int) -> Path:
 
 
 def write_server_pidfile(
-    port: int, pid: int, version: str = "", llm_observer: Optional[bool] = None
+    port: int,
+    pid: int,
+    version: str = "",
+    llm_observer: Optional[bool] = None,
+    coding_memory: Optional[bool] = None,
 ) -> None:
     """Record the uvicorn server spawned on ``port`` (presence evidence).
 
     ``llm_observer`` records whether the server was spawned with the Claude
     observer's environment: a server keeps the LLM config it booted with, so a
     later session joining it must learn which one that was, not assume its own.
+    ``coding_memory`` does the same for coding distillation
+    (DISTILLATION_MODE=coding, SDK-1336).
     """
     record = {
         "pid": int(pid),
@@ -3246,6 +3451,8 @@ def write_server_pidfile(
     }
     if llm_observer is not None:
         record["llm_observer"] = bool(llm_observer)
+    if coding_memory is not None:
+        record["coding_memory"] = bool(coding_memory)
     try:
         _write_json_file(_server_pidfile(port), record)
     except Exception as exc:
@@ -3261,6 +3468,93 @@ def live_server_record(port: int) -> dict:
     except Exception:
         return {}
     return record if isinstance(record, dict) else {}
+
+
+_CODING_RESTART_ADVICE = (
+    "To restart it, close the other Claude Code and Codex sessions using Cognee; the "
+    "server stops on its own, and the next session starts it in {mode}."
+)
+_CODING_UNOWNED_ADVICE = (
+    "Shut it down and restart the plugin (start a new session); the plugin then starts "
+    "its own server in coding mode."
+)
+
+
+def coding_server_note(port: int, coding: bool) -> str:
+    """The SessionStart note when the running local server's distillation mode
+    differs from this session's coding memory setting (SDK-1336), or ''.
+
+    The coding env (DISTILLATION_MODE=coding, AUTO_FEEDBACK=false) reaches only a
+    server this plugin spawns, and a shared server keeps the mode it booted
+    with, so a session joining one learns it from the pidfile instead. Never
+    restarts the server: other sessions are using it.
+    """
+    record = live_server_record(port)
+    stamp = record.get("coding_memory") if record else None
+    pid = int(record.get("pid", 0) or 0) if record else 0
+    if not pid:
+        # No pidfile record: the plugin did not start this server, so it never
+        # stops on its own when the sessions close.
+        return coding_unowned_server_note() if coding else ""
+    if not isinstance(stamp, bool):
+        if not coding:
+            return ""
+        return (
+            "Cognee coding memory: a Cognee server was already running and it is unknown "
+            "whether it runs coding mode (it was started by another integration or an "
+            "older plugin version), so it may not make coding lessons until it restarts. "
+            + _CODING_RESTART_ADVICE.format(mode="coding mode")
+        )
+    if stamp == coding:
+        return ""
+    kill_now = (
+        f"To restart it now, run `kill {pid}` and start a new session (an improve in "
+        "progress is cut short, and other open sessions have no memory until they restart)."
+    )
+    if coding:
+        return (
+            f"Cognee coding memory: the running Cognee server (pid {pid}) was started "
+            "without coding mode, so it won't make coding lessons until it restarts. "
+            + _CODING_RESTART_ADVICE.format(mode="coding mode")
+            + " "
+            + kill_now
+        )
+    return (
+        f"Cognee Memory: the running Cognee server (pid {pid}) was started in coding "
+        "memory mode, so it runs coding distillation without per-call feedback, and this "
+        "session's normal distillation and feedback won't apply until it restarts. "
+        + _CODING_RESTART_ADVICE.format(mode="normal mode")
+        + " "
+        + kill_now
+    )
+
+
+def coding_unowned_server_note(
+    url: str = "", *, remote: bool = False, managed: bool = False
+) -> str:
+    """The coding-mode SessionStart note for a server the plugin did not start.
+
+    Its mode is unknown: a local server with no pidfile record, a remote URL or a
+    managed endpoint (``COGNEE_MANAGED_ENDPOINT``). Cognee Cloud is not asked
+    here. A remote URL or managed endpoint also has to be unset before the
+    restart, or the plugin connects to the same server again.
+    """
+    where = f"the Cognee server at {url}" if url and (remote or managed) else "this Cognee server"
+    note = (
+        f"Cognee coding memory: {where} wasn't started by the plugin, so it's unknown "
+        "whether it runs coding mode, and it may not make coding lessons. " + _CODING_UNOWNED_ADVICE
+    )
+    settings = [
+        name
+        for name, on in (("COGNEE_BASE_URL", remote), ("COGNEE_MANAGED_ENDPOINT", managed))
+        if on
+    ]
+    if settings:
+        note += (
+            f" Remove {' and '.join(settings)} (from your environment or ~/.cognee/.env) "
+            "before restarting, or the plugin reconnects to the same server."
+        )
+    return note
 
 
 def clear_server_pidfile(port: int) -> None:
@@ -3771,7 +4065,7 @@ def with_base_url_notice(
     """
     if notice is None:
         notices = []
-        for source in (base_url_change_notice, capture_policy_notice):
+        for source in (base_url_change_notice, capture_policy_notice, rejected_key_notice):
             try:
                 text = source()
             except Exception as exc:
@@ -3795,6 +4089,31 @@ def with_base_url_notice(
     return result
 
 
+def rejected_key_notice() -> str:
+    """The notice for a key of the user's that this workspace refuses, once per host.
+
+    Asked for every principal key the session can resolve, not for the key it
+    sends: session start aborts on a refused principal key while the hooks still
+    send a working agent key. A refused agent key gets no notice: it is not the
+    user's to fix, and session start replaces it.
+    """
+    from _api_key_guard import take_notice
+
+    url = _local_api_url()
+    agent_key = load_cached_agent_key(_normalize_service_url(url))
+    keys = [
+        str(os.environ.get("COGNEE_API_KEY", "") or "").strip(),
+        str(os.environ.get("COGNEE_PRINCIPAL_API_KEY", "") or "").strip(),
+        load_cached_api_key(_normalize_service_url(url)),
+    ]
+    for key in dict.fromkeys(keys):
+        if key and key != agent_key:
+            text = take_notice(url, key, PLUGIN_KEY)
+            if text:
+                return text
+    return ""
+
+
 def read_connection_state() -> dict:
     """Return the connection marker dict (with 'state'), or {} — for hook use.
 
@@ -3812,6 +4131,100 @@ def read_connection_state() -> dict:
     if "state" not in raw and raw.get("ready_at"):
         raw["state"] = "ready"
     return raw
+
+
+def session_connection_state(session_key: str) -> dict:
+    """The connection record that one session last wrote, or {}.
+
+    ``read_connection_state`` returns the shared marker, which holds whatever
+    the last writer on this machine saw. This is the per-session copy, the one
+    the status line of that session renders.
+    """
+    if not _session_key_path_safe(session_key):
+        return {}
+    try:
+        raw = json.loads((_CONN_STATE_DIR / f"{session_key}.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+# Failures that describe the server, not the key one session used: a fresher one
+# in the shared marker applies to every session of that server.
+_SERVER_WIDE_FAILURE_STATES = ("unreachable", "server_error")
+
+
+def connection_state_for(service_url: str) -> dict:
+    """The connection record this session should act on for ``service_url``.
+
+    The shared marker holds whatever the last writer on this machine saw, and
+    that writer may be another host (Codex, Cursor) or a session of another
+    server. So a session reads its own record first, the one its status line
+    renders, and the shared marker only in two cases:
+
+    - the session has no record of its own yet;
+    - the shared marker holds a fresher ``unreachable`` / ``server_error`` for
+      this very server: an outage another session has just met is this
+      session's outage too. ``auth_failed`` is left out, it describes the key
+      that session used.
+
+    The caller still compares ``base_url`` with its own server.
+    """
+    shared = read_connection_state()
+    mine = session_connection_state(get_session_key())
+    if not mine:
+        return shared
+    if "state" not in mine and mine.get("ready_at"):
+        mine["state"] = "ready"  # legacy record, as in read_connection_state
+
+    def _at(record: dict) -> float:
+        try:
+            return float(record.get("checked_at") or record.get("ready_at") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    url = _normalize_service_url(service_url)
+    if (
+        str(shared.get("state") or "") in _SERVER_WIDE_FAILURE_STATES
+        and url
+        and _normalize_service_url(str(shared.get("base_url") or "")) == url
+        and _at(shared) > _at(mine)
+    ):
+        return shared
+    return mine
+
+
+def connection_ready(service_url: str, *, max_age=None) -> bool:
+    """Whether this session's record says ``service_url`` is up, with no request.
+
+    ``max_age`` (seconds) also asks that the record be that recent; ``None``
+    accepts any age. See ``connection_state_for`` for which record is read.
+    """
+    record = connection_state_for(service_url)
+    if str(record.get("state") or "") != "ready":
+        return False
+    marked = _normalize_service_url(str(record.get("base_url") or ""))
+    if marked and marked != _normalize_service_url(service_url):
+        return False
+    if max_age is None:
+        return True
+    try:
+        checked_at = float(record.get("checked_at") or record.get("ready_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    return datetime.now(timezone.utc).timestamp() - checked_at <= max_age
+
+
+def datasets_path(service_url: str = "") -> str:
+    """The path of the dataset collection as ``service_url`` routes it.
+
+    Cognee Cloud registers the collection with a trailing slash and the
+    open-source server without one, and each answers the other spelling with a
+    307, which costs a second request. Decided by host name: a Cloud tenant on
+    a domain of its own gets the bare path and that one redirect.
+    """
+    cloud = is_cognee_cloud_url(service_url or _local_api_url())
+    return "/api/v1/datasets/" if cloud else "/api/v1/datasets"
 
 
 def authed_liveness(service_url: str = "", api_key: str = "", timeout: float = 1.5) -> str:
@@ -3835,15 +4248,18 @@ def authed_liveness(service_url: str = "", api_key: str = "", timeout: float = 1
     base = _normalize_service_url(service_url or _local_api_url())
     if not base:
         return "unknown"
-    key = str(api_key or _api_key() or "").strip()
+    try:
+        key = str(api_key or _api_key() or "").strip()
+    except Exception:
+        key = ""  # plugin identity is required and not connected yet
     if not key:
         # No key to authenticate with — can't classify auth; let the caller
         # fall back to an unauthenticated reachability check.
         return "unknown"
-    req = urllib.request.Request(f"{base}/api/v1/datasets", method="GET")
+    req = urllib.request.Request(base + datasets_path(base), method="GET")
     req.add_header("X-Api-Key", key)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_https_context()) as resp:
+        with guarded_urlopen(req, timeout=timeout, context=_https_context()) as resp:
             status = resp.status
             if 200 <= status < 300:
                 return "ready"
@@ -4014,7 +4430,9 @@ def server_ready_hint(service_url: str = "") -> bool:
 
     True iff a readiness marker exists, is within TTL, and (if given) matches
     the service URL. A stale/missing marker returns False so recall fast-skips
-    while the server is still warming.
+    while the server is still warming. This reads the shared marker only; Cloud
+    hooks use ``connection_ready``, which reads the session's own record and
+    sets no age limit.
     """
     try:
         raw = json.loads(_SERVER_READY_MARKER.read_text(encoding="utf-8"))
@@ -4045,9 +4463,18 @@ _PROBE_FAIL_BACKOFF_SECONDS = 10.0
 
 
 def server_usable(service_url: str = "", probe_timeout: float = 1.0) -> bool:
-    """Ready hint, refreshed by a cheap /health probe when stale.
+    """Whether a hook should send its requests to this server now.
 
-    ``server_ready_hint`` alone conflates "marker TTL expired" with "server
+    **Cloud mode** sends nothing: it answers from this session's connection
+    record (``connection_ready``), and a "ready" record counts at any age. The
+    background worker does not re-check a server it knows is up, because every
+    check wakes the tenant's database (CLO-1811), so an old "ready" is the
+    normal state there. The record changes when a request records a refusal or
+    an error, or when the worker's own check does. A request that only times
+    out records nothing, so a server that hangs keeps its "ready".
+
+    **Local mode** is the ready hint, refreshed by a cheap /health probe when
+    stale. ``server_ready_hint`` alone conflates "marker TTL expired" with "server
     down": the marker is only refreshed on the prompt path, so during a long
     agent turn it goes stale while the server is healthy — and every write
     hook then buffers to the warmup spillway for no reason, leaving a backlog
@@ -4056,10 +4483,14 @@ def server_usable(service_url: str = "", probe_timeout: float = 1.0) -> bool:
     hooks keep the marker fresh for the whole turn and the buffer only fills
     when the server is actually unreachable.
     """
+    from _api_key_guard import is_rejected
     from _cloud_worker import enabled as cloud_enabled
 
+    if is_rejected(service_url or _local_api_url(), _api_key()):
+        return False
+
     if cloud_enabled({"base_url": service_url or _local_api_url()}):
-        return server_ready_hint(service_url)
+        return connection_ready(service_url or _local_api_url())
     if server_ready_hint(service_url):
         return True
     now = datetime.now(timezone.utc).timestamp()
@@ -4084,695 +4515,6 @@ def server_usable(service_url: str = "", probe_timeout: float = 1.0) -> bool:
     except Exception:
         pass
     return False
-
-
-# --- Credits marker (status-line budget display, SDK-355) ---------------------
-# The status-line renderer is pure-local by contract, so the credits balance it
-# shows comes from this marker, written by hooks/watchers that are already
-# allowed to touch the network. Cloud-only: a local server has no credit
-# concept, so the fetch is gated on a non-loopback base URL (the renderer
-# independently gates on its mode label).
-_CREDITS_MARKER = _PLUGIN_DIR / "credits.json"
-_PLATFORM_API_URL_DEFAULT = "https://api.aws.cognee.ai"
-
-
-def _platform_host_for(service_url: str) -> str:
-    """``api.<env>`` for a ``tenant-<id>.<env>`` data-plane host, else "".
-
-    The cloud names its hosts by role under one environment suffix: the memory
-    data plane is ``tenant-<id>.<env>`` and the platform (billing, account) is
-    ``api.<env>``. Deriving one from the other keeps a dev tenant talking to
-    the dev platform — asking production for a dev tenant's balance 401s, and
-    the status line then never showed a number at all.
-    """
-    host = (urllib.parse.urlparse(str(service_url or "").strip()).hostname or "").lower()
-    label, _, rest = host.partition(".")
-    if not rest or not label.startswith("tenant-") or len(label) <= len("tenant-"):
-        return ""
-    return f"api.{rest}"
-
-
-def _platform_api_url() -> str:
-    """The cloud control-plane API host (billing/account routes).
-
-    Distinct from the memory data plane: cloud sessions talk to a per-tenant
-    host (``tenant-<id>.aws.cognee.ai``), which serves recall/remember/improve
-    but has NO billing routes — asking it for the credits overview 404s. The
-    billing routes live only on the platform API, which accepts the same
-    tenant ``COGNEE_API_KEY``. Derived from the configured service URL
-    (``api.<env>`` beside ``tenant-<id>.<env>``); ``COGNEE_PLATFORM_API_URL``
-    overrides, and a non-tenant URL falls back to the production platform.
-    """
-    override = str(os.environ.get("COGNEE_PLATFORM_API_URL", "") or "").strip()
-    if override:
-        return override.rstrip("/")
-    host = _platform_host_for(_local_api_url())
-    return f"https://{host}" if host else _PLATFORM_API_URL_DEFAULT
-
-
-# The marker is a MAP keyed by tenant id: several concurrent Claude sessions
-# on one machine can be connected to DIFFERENT cloud tenants, and a flat
-# last-writer-wins record made them clobber each other's balance. Each entry
-# carries the service base_url it was observed under — that binding is how
-# readers with only a URL in hand (the renderer, the Stop hook) find their
-# tenant's entry.
-_CREDITS_LOCK = _PLUGIN_DIR / "credits.lock"
-_CREDITS_LOCK_STALE_SECONDS = 30.0
-_CREDITS_ENTRY_MAX_AGE_SECONDS = 7 * 24 * 3600.0
-
-
-def read_credits_marker() -> dict:
-    """Return the tenant-keyed credits map, or {} — never raises."""
-    try:
-        raw = json.loads(_CREDITS_MARKER.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except Exception:
-        return {}
-
-
-def _credits_entry_for_url(marker: dict, service_url: str) -> tuple[str, dict]:
-    """Find the (tenant_id, entry) bound to ``service_url``, or ("", {})."""
-    want = _normalize_service_url(service_url)
-    for key, entry in marker.items():
-        if (
-            isinstance(entry, dict)
-            and _normalize_service_url(str(entry.get("base_url") or "")) == want
-        ):
-            return str(key), entry
-    return "", {}
-
-
-# --- "Not enough credits" (HTTP 402) ------------------------------------------
-# A 402 from a billable route (recall / remember / improve / entry save) is the
-# server saying "this tenant cannot pay for THIS request" — the only positive
-# exhaustion signal the plugin ever sees, and the only one that works when the
-# billing overview itself cannot be fetched (a dev tenant asking the wrong
-# platform host, an expired key). It is recorded on the tenant's marker entry
-# next to the balance, and cleared by the next billable operation that
-# succeeds. The status line renders it as "(not enough for <op>)" beside the
-# balance, or as the whole segment when no balance reading exists.
-_CREDITS_URL_KEY_PREFIX = "url:"
-
-
-def _placeholder_credits_key(service_url: str) -> str:
-    """Marker key for a 402 seen before any tenant-bound balance entry exists.
-
-    The recall hook has no tenant id (``load_resolved(identity=False)``), and a
-    dev tenant never gets a balance entry because its billing fetch fails, so
-    the note needs a home keyed by the service URL. ``refresh_credits`` folds
-    it into the real tenant entry the moment one is written.
-    """
-    return _CREDITS_URL_KEY_PREFIX + _normalize_service_url(service_url)
-
-
-def _write_credits_marker(marker: dict) -> None:
-    """Atomically replace the credits marker. Caller holds the credits lock."""
-    _CREDITS_MARKER.parent.mkdir(parents=True, exist_ok=True)
-    # Per-pid tmp: a shared staging name let one writer truncate the file
-    # another was about to os.replace into place, and the renderer briefly saw
-    # a torn marker (the "credits disappear mid-search" flicker).
-    tmp = _CREDITS_MARKER.with_name(f"{_CREDITS_MARKER.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(json.dumps(marker), encoding="utf-8")
-        os.replace(tmp, _CREDITS_MARKER)
-    finally:
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
-
-
-def _credits_entry_last_seen(entry: dict) -> float:
-    """The newest timestamp on an entry: balance reading or 402 note."""
-    stamps = [entry.get("checked_at", 0)]
-    note = entry.get("payment_required")
-    if isinstance(note, dict):
-        stamps.append(note.get("at", 0))
-    best = 0.0
-    for stamp in stamps:
-        try:
-            best = max(best, float(stamp or 0))
-        except (TypeError, ValueError):
-            continue
-    return best
-
-
-def _locate_credits_entry(marker: dict, service_url: str, tenant_id: str = "") -> str:
-    """The marker key for this session's tenant: explicit id, URL binding, or
-    the URL placeholder (which may not exist yet)."""
-    key = str(tenant_id or "").strip()
-    if key:
-        return key
-    key, _ = _credits_entry_for_url(marker, service_url)
-    return key or _placeholder_credits_key(service_url)
-
-
-def record_payment_required(op_label: str, *, tenant_id: str = "") -> None:
-    """Note that ``op_label`` was refused with HTTP 402 on this tenant.
-
-    Best-effort and never raises: the caller is a hook on the keystroke->answer
-    path or a background sync, and a marker problem must not become theirs.
-    No-op on a local server (no credits concept).
-    """
-    service_url = _local_api_url()
-    if service_url_is_local(service_url):
-        return
-    op = str(op_label or "operation").strip()[:24] or "operation"
-    try:
-        acquired = _try_acquire_credits_lock()
-        try:
-            marker = read_credits_marker()
-            key = _locate_credits_entry(marker, service_url, tenant_id)
-            entry = marker.get(key)
-            entry = dict(entry) if isinstance(entry, dict) else {}
-            entry.setdefault("base_url", service_url)
-            entry["payment_required"] = {
-                "op": op,
-                "at": datetime.now(timezone.utc).timestamp(),
-            }
-            marker[key] = entry
-            _write_credits_marker(marker)
-        finally:
-            if acquired:
-                _release_credits_lock()
-        hook_log("credits_payment_required", {"op": op, "base_url": service_url})
-    except Exception as exc:
-        hook_log("credits_marker_write_failed", {"error": str(exc)[:200], "op": op})
-
-
-def clear_payment_required(*, tenant_id: str = "") -> None:
-    """Drop the 402 note once a billable operation on this tenant succeeded.
-
-    Cheap when there is nothing to clear (one small read, no lock, no write),
-    which is the steady state on every prompt. Never raises; no-op locally.
-    """
-    service_url = _local_api_url()
-    if service_url_is_local(service_url):
-        return
-    try:
-        marker = read_credits_marker()
-        key = _locate_credits_entry(marker, service_url, tenant_id)
-        entry = marker.get(key)
-        if not isinstance(entry, dict) or "payment_required" not in entry:
-            return
-        acquired = _try_acquire_credits_lock()
-        try:
-            marker = read_credits_marker()
-            entry = marker.get(key)
-            if not isinstance(entry, dict):
-                return
-            entry = dict(entry)
-            note = entry.pop("payment_required", None)
-            if key.startswith(_CREDITS_URL_KEY_PREFIX) and "remaining_usd" not in entry:
-                # A placeholder held nothing but the note: remove it outright.
-                marker.pop(key, None)
-            else:
-                marker[key] = entry
-            _write_credits_marker(marker)
-        finally:
-            if acquired:
-                _release_credits_lock()
-        hook_log(
-            "credits_payment_cleared",
-            {"op": (note or {}).get("op") if isinstance(note, dict) else None},
-        )
-    except Exception as exc:
-        hook_log("credits_marker_write_failed", {"error": str(exc)[:200], "op": "clear"})
-
-
-def _try_acquire_credits_lock() -> bool:
-    """Guard the marker's read-modify-write; concurrent writers on different
-    tenants would otherwise each write back a map missing the other's entry.
-    Fail-open like the drain lock: a rare lost update beats a wedged marker."""
-    try:
-        _PLUGIN_DIR.mkdir(parents=True, exist_ok=True)
-        if _CREDITS_LOCK.exists():
-            try:
-                if time.time() - _CREDITS_LOCK.stat().st_mtime > _CREDITS_LOCK_STALE_SECONDS:
-                    _CREDITS_LOCK.unlink()
-            except FileNotFoundError:
-                pass
-        fd = os.open(str(_CREDITS_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.close(fd)
-        return True
-    except FileExistsError:
-        return False
-    except Exception:
-        return True
-
-
-def _release_credits_lock() -> None:
-    try:
-        _CREDITS_LOCK.unlink()
-    except Exception:
-        pass
-
-
-def _select_tenant_budget(overview: dict, tenant_id: str) -> dict | None:
-    """Return the budget record of OUR tenant from the credits overview, or None.
-
-    Exact match only, on purpose: the display answers "what does the tenant I
-    am connected to have left?", and no other number is a valid answer. The
-    overview's account-wide ``budget`` aggregates every workspace the user
-    owns, and its ``tenants`` list may contain workspaces other than the one
-    this session talks to (e.g. your personal workspace while connected to a
-    shared tenant someone else owns) — showing either would be wrong, so with
-    no exact match the caller shows nothing at all.
-    """
-    tenants = overview.get("tenants")
-    tenants = [t for t in tenants if isinstance(t, dict)] if isinstance(tenants, list) else []
-    for t in tenants:
-        if str(t.get("tenantId") or "").strip() == tenant_id:
-            return {
-                "remaining_usd": t.get("remainingUsd"),
-                "spent_usd": t.get("spentUsd"),
-                "total_usd": t.get("maxBudgetUsd"),
-            }
-    return None
-
-
-def refresh_credits(op_label: str = "", *, tenant_id: str = "", timeout: float = 3.0) -> dict:
-    """Fetch the cloud credits overview and update this tenant's marker entry.
-
-    Best-effort by contract: any failure returns {} and leaves the existing
-    marker untouched — the renderer shows the age of an old reading instead,
-    and a fetch problem must never propagate into the calling hook.
-
-    ``tenant_id`` comes from ``load_resolved()`` (the connections/me lookup)
-    when the caller has it; otherwise the tenant is recovered from the marker
-    entry already bound to this service URL (established by the prompt-time
-    refresh). Strictly the CONNECTED tenant's budget or nothing: when the
-    tenant cannot be determined, or is not in the overview, no entry is
-    written and the segment simply does not render.
-
-    ``op_label`` ("turn" / "remember" / "improve") attributes the spend
-    recorded since the previous reading OF THIS TENANT to the operation that
-    just ran. Approximate by design — the cloud aggregates spend
-    asynchronously and concurrent operations overlap, so the delta reads as
-    "~cost", not an invoice. A non-positive delta (aggregation lag, or a
-    top-up between readings) refreshes the balance but records no last_op:
-    a negative "cost" is meaningless, and the prior last_op is kept so the
-    display doesn't flicker away on every idle refresh.
-    """
-    service_url = _local_api_url()
-    if service_url_is_local(service_url):
-        return {}
-    platform_url = _platform_api_url()
-    try:
-        marker = read_credits_marker()
-        tenant_id = str(tenant_id or "").strip()
-        if not tenant_id:
-            tenant_id, _ = _credits_entry_for_url(marker, service_url)
-        if not tenant_id:
-            # Connected tenant unknown (no id from the caller, no prior URL
-            # binding): show nothing rather than someone's other workspace or
-            # the all-tenants aggregate. Skipped BEFORE the fetch — a doomed
-            # lookup is not worth a network call.
-            hook_log("credits_refresh_skipped_no_tenant", {"base_url": service_url})
-            return {}
-        overview = _json_http_request(
-            "/api/v1/billing/credits/overview",
-            None,
-            method="GET",
-            timeout=timeout,
-            base_url=platform_url,
-        )
-        budget = _select_tenant_budget(overview or {}, tenant_id)
-        if budget is None:
-            hook_log(
-                "credits_tenant_not_in_overview",
-                {"tenant_id": tenant_id, "platform_url": platform_url},
-            )
-            return {}
-        remaining = budget.get("remaining_usd")
-        spent = budget.get("spent_usd")
-        if remaining is None and spent is None:
-            hook_log(
-                "credits_fetch_empty",
-                {"platform_url": platform_url, "tenant_id": tenant_id},
-            )
-            return {}
-        now_ts = datetime.now(timezone.utc).timestamp()
-        entry_key = tenant_id
-        entry = {
-            "remaining_usd": remaining,
-            "spent_usd": spent,
-            "total_usd": budget.get("total_usd"),
-            # The service URL this tenant was observed under: the renderer and
-            # tenantless callers look their entry up by it.
-            "base_url": service_url,
-            "platform_url": platform_url,
-            "tenant_id": tenant_id,
-            "checked_at": now_ts,
-        }
-        acquired = _try_acquire_credits_lock()
-        try:
-            # Re-read under the lock: another tenant's refresh may have
-            # updated the map since the pre-fetch read.
-            marker = read_credits_marker()
-            prior = marker.get(entry_key)
-            prior = prior if isinstance(prior, dict) else {}
-            last_op = prior.get("last_op")
-            # A 402 note outlives the balance refresh: a small positive balance
-            # can still be "not enough", and only a SUCCESSFUL operation knows
-            # otherwise. Adopt a note parked on the URL placeholder too — the
-            # recall hook records without a tenant id, and this is the first
-            # tenant-bound entry for the URL.
-            placeholder = marker.get(_placeholder_credits_key(service_url))
-            payment_required = prior.get("payment_required")
-            if not isinstance(payment_required, dict) and isinstance(placeholder, dict):
-                payment_required = placeholder.get("payment_required")
-            if op_label:
-                delta = None
-                try:
-                    # Prefer the spend counter; fall back to the remaining-
-                    # balance drop when the API reports only one of the two.
-                    if spent is not None and prior.get("spent_usd") is not None:
-                        delta = float(spent) - float(prior["spent_usd"])
-                    elif remaining is not None and prior.get("remaining_usd") is not None:
-                        delta = float(prior["remaining_usd"]) - float(remaining)
-                except (TypeError, ValueError):
-                    delta = None
-                if delta is not None and delta > 0:
-                    last_op = {
-                        "label": str(op_label)[:24],
-                        "cost_usd": round(delta, 4),
-                        "at": now_ts,
-                    }
-            if isinstance(last_op, dict):
-                entry["last_op"] = last_op
-            if isinstance(payment_required, dict):
-                entry["payment_required"] = payment_required
-            marker[entry_key] = entry
-            marker.pop(_placeholder_credits_key(service_url), None)
-            # Prune long-dead tenants so one-off connections don't accumulate.
-            for key in [
-                k
-                for k, v in marker.items()
-                if k != entry_key
-                and (
-                    not isinstance(v, dict)
-                    or now_ts - _credits_entry_last_seen(v) > _CREDITS_ENTRY_MAX_AGE_SECONDS
-                )
-            ]:
-                marker.pop(key, None)
-            _write_credits_marker(marker)
-        finally:
-            if acquired:
-                _release_credits_lock()
-        return entry
-    except Exception as exc:
-        # platform_url in the detail: a 404 here once cost a PID-correlation
-        # hunt to discover WHICH host was being asked.
-        hook_log(
-            "credits_fetch_failed",
-            {"error": str(exc)[:200], "platform_url": platform_url},
-        )
-        return {}
-
-
-# --- Plugin update check (Phase 2) -------------------------------------------
-# A background, hourly-guarded check comparing the installed plugin version against
-# the version published on the marketplace's git ref. The network call runs only
-# here (in the background idle watcher); the hot path (SessionStart message,
-# status line) merely READS the marker file this writes — never the network.
-# Talks only to raw.githubusercontent (CDN, no API rate limit) over the shared
-# certifi TLS context. Opt out with COGNEE_UPDATE_CHECK=off.
-_UPDATE_CHECK_FILE = _PLUGIN_DIR / "update-check.json"
-_UPDATE_CHECK_INTERVAL_DEFAULT = 3600.0
-_UPDATE_DEFAULT_REPO = "topoteretes/cognee-integrations"
-_UPDATE_DEFAULT_REF = "main"
-_UPDATE_PLUGIN_ENTRY = "cognee-memory"
-_KNOWN_MARKETPLACES = Path.home() / ".claude" / "plugins" / "known_marketplaces.json"
-# Claude Code's install registry: rewritten the moment `/plugin update` (or a
-# marketplace auto-update) installs a new version — unlike the version-pinned
-# plugin dirs, it reflects an update in the same session it happened in.
-_INSTALLED_PLUGINS_FILE = Path.home() / ".claude" / "plugins" / "installed_plugins.json"
-
-
-def _update_check_enabled() -> bool:
-    return os.environ.get("COGNEE_UPDATE_CHECK", "").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
-def _parse_semver(value: str):
-    """Parse the numeric X.Y.Z core (ignoring any -pre/+build suffix); None if not X.Y.Z."""
-    core = str(value or "").strip().lstrip("vV").split("-", 1)[0].split("+", 1)[0]
-    parts = core.split(".")
-    if len(parts) != 3:
-        return None
-    try:
-        return tuple(int(p) for p in parts)
-    except ValueError:
-        return None
-
-
-def _semver_gt(a: str, b: str) -> bool:
-    pa, pb = _parse_semver(a), _parse_semver(b)
-    return bool(pa and pb and pa > pb)
-
-
-def _installed_plugin_version() -> str:
-    candidates = []
-    root = os.environ.get("CLAUDE_PLUGIN_ROOT", "").strip()
-    if root:
-        candidates.append(Path(root) / ".claude-plugin" / "plugin.json")
-    candidates.append(Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.json")
-    for path in candidates:
-        try:
-            version = str(json.loads(path.read_text(encoding="utf-8")).get("version") or "").strip()
-            if version:
-                return version
-        except Exception:
-            continue
-    return ""
-
-
-def _recorded_install_version() -> str:
-    """Newest cognee-memory version recorded in Claude Code's install registry.
-
-    ``installed_plugins.json`` maps ``<plugin>@<marketplace>`` to a list of
-    installs. '' when the file is missing, unreadable, or has no parseable
-    cognee-memory entry. Mirrored (not imported) by the status-line renderer,
-    which stays free of this module.
-    """
-    try:
-        data = json.loads(_INSTALLED_PLUGINS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return ""
-    plugins = data.get("plugins") if isinstance(data, dict) else None
-    if not isinstance(plugins, dict):
-        return ""
-    best, best_str = (), ""
-    for key, installs in plugins.items():
-        if str(key).split("@", 1)[0] != _UPDATE_PLUGIN_ENTRY:
-            continue
-        for install in installs if isinstance(installs, list) else []:
-            version = str(install.get("version") or "") if isinstance(install, dict) else ""
-            parsed = _parse_semver(version)
-            if parsed and parsed > best:
-                best, best_str = parsed, version
-    return best_str
-
-
-_UPDATE_DEFAULT_PLUGIN_ID = _UPDATE_PLUGIN_ENTRY + "@cognee"
-
-
-def installed_plugin_id() -> str:
-    """The ``<plugin>@<marketplace>`` id this install is registered under.
-
-    The marketplace half depends on where the user installed from
-    (``cognee-memory@cognee`` from this repo's marketplace,
-    ``cognee-memory@anthropic-plugin-directory`` from the official directory),
-    and ``/plugin update`` only accepts the id the install is actually
-    registered under. Reads Claude Code's install registry; when several
-    marketplaces have an entry, prefers the one holding the newest version.
-    Falls back to the repo marketplace id when the registry is missing or
-    has no cognee-memory entry.
-    """
-    try:
-        data = json.loads(_INSTALLED_PLUGINS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return _UPDATE_DEFAULT_PLUGIN_ID
-    plugins = data.get("plugins") if isinstance(data, dict) else None
-    if not isinstance(plugins, dict):
-        return _UPDATE_DEFAULT_PLUGIN_ID
-    best_key, best = "", ()
-    for key, installs in plugins.items():
-        name, sep, marketplace = str(key).partition("@")
-        if name != _UPDATE_PLUGIN_ENTRY or not sep or not marketplace:
-            continue
-        newest = ()
-        for install in installs if isinstance(installs, list) else []:
-            version = str(install.get("version") or "") if isinstance(install, dict) else ""
-            parsed = _parse_semver(version)
-            if parsed and parsed > newest:
-                newest = parsed
-        if not best_key or newest > best:
-            best_key, best = str(key), newest
-    return best_key or _UPDATE_DEFAULT_PLUGIN_ID
-
-
-def _update_source() -> Optional[tuple]:
-    """Return (repo, ref) to read the published version from, or None to skip.
-
-    Reads the 'cognee' marketplace source from Claude's known_marketplaces.json.
-    A non-github source (e.g. a local-path dev install) returns None so local
-    checkouts never nag themselves; a missing/odd file falls back to the default
-    repo (the normal published case).
-    """
-    try:
-        data = json.loads(_KNOWN_MARKETPLACES.read_text(encoding="utf-8"))
-        entry = data.get("cognee") if isinstance(data, dict) else None
-        source = entry.get("source") if isinstance(entry, dict) else None
-        if isinstance(source, dict):
-            if source.get("source") == "github" and source.get("repo"):
-                return str(source["repo"]), str(source.get("ref") or _UPDATE_DEFAULT_REF)
-            return None  # non-github (local path / other): skip, don't self-nag
-    except FileNotFoundError:
-        pass
-    except Exception as exc:
-        hook_log("update_source_read_failed", {"error": str(exc)[:200]})
-    return _UPDATE_DEFAULT_REPO, _UPDATE_DEFAULT_REF
-
-
-def _fetch_published_version(repo: str, ref: str, etag: str) -> tuple:
-    """GET the raw marketplace.json and read the plugin entry's version.
-
-    Returns (version, new_etag, error). version is '' on 304/not-found/error so
-    the caller keeps the previously-known latest.
-    """
-    url = f"https://raw.githubusercontent.com/{repo}/{ref}/.claude-plugin/marketplace.json"
-    req = urllib.request.Request(url, method="GET")
-    if etag:
-        req.add_header("If-None-Match", etag)
-    try:
-        with urllib.request.urlopen(req, timeout=5.0, context=_https_context()) as resp:
-            body = resp.read().decode("utf-8")
-            new_etag = resp.headers.get("ETag", "") or etag
-            data = json.loads(body)
-            plugins = data.get("plugins", []) if isinstance(data, dict) else []
-            for plugin in plugins:
-                if isinstance(plugin, dict) and plugin.get("name") == _UPDATE_PLUGIN_ENTRY:
-                    return str(plugin.get("version") or ""), new_etag, ""
-            return "", new_etag, "entry_not_found"
-    except urllib.error.HTTPError as exc:
-        if exc.code == 304:
-            return "", etag, ""  # unchanged since last check
-        return "", etag, f"http_{exc.code}"
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        return "", etag, str(exc)[:120]
-
-
-def maybe_check_for_update() -> None:
-    """Background, ≤hourly update check. Writes the marker. Never raises.
-
-    Call from a background process (the idle watcher) — never a synchronous hook,
-    since it may make a network call (bounded to 5s, ≤ once per interval).
-    """
-    try:
-        if not _update_check_enabled():
-            return
-        marker = _load_json_file(_UPDATE_CHECK_FILE)
-        interval = _float_env("COGNEE_UPDATE_CHECK_INTERVAL", _UPDATE_CHECK_INTERVAL_DEFAULT)
-        now = datetime.now(timezone.utc).timestamp()
-        if now - float(marker.get("last_checked_at", 0) or 0) < interval:
-            return  # checked recently
-        source = _update_source()
-        if source is None:
-            return  # local-dev / unknown source
-        repo, ref = source
-        installed = _installed_plugin_version()
-        latest, etag, error = _fetch_published_version(repo, ref, str(marker.get("etag") or ""))
-        if not latest:
-            latest = str(marker.get("latest_version") or "")  # 304/error: keep prior
-        update_available = bool(installed and latest and _semver_gt(latest, installed))
-        _write_json_file(
-            _UPDATE_CHECK_FILE,
-            {
-                "last_checked_at": now,
-                "installed_version": installed,
-                "latest_version": latest,
-                "update_available": update_available,
-                "etag": etag,
-                "source": f"{repo}@{ref}",
-                "error": error,
-                # preserved so the SessionStart message shows once per new version
-                "notified_version": str(marker.get("notified_version") or ""),
-            },
-        )
-        hook_log(
-            "update_check",
-            {
-                "installed": installed,
-                "latest": latest,
-                "available": update_available,
-                "error": error,
-            },
-        )
-    except Exception as exc:
-        hook_log("update_check_failed", {"error": str(exc)[:200]})
-
-
-def read_update_status() -> dict:
-    """Zero-network read of the update marker for surfacing.
-
-    Returns the marker dict only when an update is genuinely available; {} when
-    disabled, absent, or already current (so callers can treat truthiness as
-    "should nudge").
-
-    The marker is a snapshot from the last background check, so it goes stale the
-    moment the plugin is updated — it would keep claiming an update is available
-    until the next check (≤ an hour later). Guard against that here, at read time:
-    the snapshot is only trustworthy while its ``installed_version`` is still the
-    version actually running. A mismatch means the update already landed, so the
-    nudge is suppressed immediately rather than after the next network check.
-    Two suppression signals, either one clears the nudge:
-    - the running version moved past the marker's ``installed_version`` (the
-      session restarted into the new copy), or
-    - Claude Code's install registry (``installed_plugins.json``) already
-      records a version at or past ``latest_version`` — `/plugin update`
-      rewrites it immediately, so this clears the nudge in the very session
-      the update happened in, even though that session still RUNS the old
-      copy (installs are version-pinned dirs and only a restart re-points
-      the hooks).
-    """
-    if not _update_check_enabled():
-        return {}
-    marker = _load_json_file(_UPDATE_CHECK_FILE)
-    if not (
-        isinstance(marker, dict)
-        and marker.get("update_available")
-        and marker.get("installed_version")
-        and marker.get("latest_version")
-    ):
-        return {}
-    # An undeterminable running version falls back to trusting the marker, so a
-    # missing/unreadable plugin.json degrades to the previous behaviour.
-    running = _installed_plugin_version()
-    if running and running != marker.get("installed_version"):
-        return {}
-    recorded = _parse_semver(_recorded_install_version())
-    published = _parse_semver(str(marker.get("latest_version") or ""))
-    if recorded and published and recorded >= published:
-        return {}
-    return marker
-
-
-def mark_update_notified(version: str) -> None:
-    """Record that the one-time SessionStart message for `version` has been shown."""
-    try:
-        marker = _load_json_file(_UPDATE_CHECK_FILE)
-        if not marker:
-            return
-        marker["notified_version"] = str(version or "")
-        _write_json_file(_UPDATE_CHECK_FILE, marker)
-    except Exception as exc:
-        hook_log("update_notified_write_failed", {"error": str(exc)[:200]})
 
 
 def resolve_runtime_mode() -> dict:
@@ -4844,7 +4586,7 @@ def urlopen_following_307(req, *, timeout: float, context=None):
 
     for _ in range(_MAX_REDIRECT_REPLAYS):
         try:
-            return urllib.request.urlopen(req, timeout=timeout, context=context)
+            return guarded_urlopen(req, timeout=timeout, context=context)
         except urllib.error.HTTPError as exc:
             if exc.code not in _REDIRECT_REPLAY_CODES:
                 raise
@@ -4866,7 +4608,7 @@ def urlopen_following_307(req, *, timeout: float, context=None):
                 target, data=req.data, headers=dict(req.headers), method=req.get_method()
             )
             req = replay
-    return urllib.request.urlopen(req, timeout=timeout, context=context)
+    return guarded_urlopen(req, timeout=timeout, context=context)
 
 
 _FALSE = {"0", "false", "no", "off"}
@@ -5116,24 +4858,106 @@ def write_outcome_ambiguous(exc: Exception) -> bool:
     return True
 
 
-def disconnect_plugin_agent_via_http(*, principal_key: str, timeout: float = 20.0) -> bool:
-    """DELETE /api/v1/integrations/plugins/{PLUGIN_KEY}: revoke this plugin's agent keys.
+def revoke_minted_agent_key(*, principal_key: str, key_id: str, timeout: float = 20.0) -> bool:
+    """Revoke the key this machine just minted and nobody will hold. Best-effort.
 
-    The agent user and its data stay (re-provisioning later revives the same
-    identity with a fresh key). Used when SessionStart discards a key it just
-    minted, so no valid key nobody holds is left behind. Best-effort.
+    Only that key goes (``DELETE /plugins/{plugin_key}/keys/{key_id}``): other
+    machines hold keys for the same agent, and disconnecting the plugin would
+    log every one of them out. Without an id there is nothing safe to revoke;
+    the unused key is pruned server-side once the agent fills up.
     """
-    if not str(principal_key or "").strip():
+    if not str(principal_key or "").strip() or not str(key_id or "").strip():
         return False
     status, _ = _control_plane_request(
-        f"/api/v1/integrations/plugins/{PLUGIN_KEY}",
+        f"/api/v1/integrations/plugins/{PLUGIN_KEY}/keys/{urllib.parse.quote(key_id, safe='')}",
         api_key=principal_key,
         method="DELETE",
         timeout=timeout,
     )
     if status != 200:
-        hook_log("plugin_disconnect_failed", {"status": status})
+        hook_log("plugin_key_revoke_failed", {"status": status, "key_id": key_id})
     return status == 200
+
+
+#: OpenAPI marker the server sets on the provision operation (cognee#6113):
+#: provisioning only ever adds a key and never revokes another, so any machine
+#: may provision. Servers without it rotate every key on provision; the plugin
+#: never provisions against them.
+ADDITIVE_KEYS_MARKER = "x-cognee-additive-plugin-keys"
+_PROVISION_OPERATION = "/api/v1/integrations/plugins/{plugin_key}/provision"
+_ADDITIVE_KEYS_CAPABILITY: dict[str, bool] = {}
+
+
+def additive_plugin_keys_supported(
+    *, principal_key: str, service_url: str = "", timeout: float = 10.0
+) -> bool:
+    """Does this server's provision route only ADD keys (never revoke others)?
+
+    Read from the marker on the provision operation in ``/openapi.json`` and
+    remembered per server for this process. Anything short of an explicit
+    ``true`` — an older server, an unreadable spec, a failed request — is
+    False, and the plugin does not provision.
+    """
+    base_url = _normalize_service_url(service_url or _local_api_url())
+    if base_url in _ADDITIVE_KEYS_CAPABILITY:
+        return _ADDITIVE_KEYS_CAPABILITY[base_url]
+    try:
+        spec = _json_http_request(
+            "/openapi.json",
+            method="GET",
+            api_key=principal_key or None,
+            base_url=base_url,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        hook_log("plugin_capability_probe_failed", {"error": str(exc)[:200]})
+        # Not cached: a transient failure must not keep this process from
+        # provisioning once the server answers again.
+        return False
+    operation = (
+        spec.get("paths", {}).get(_PROVISION_OPERATION, {}).get("post", {})
+        if isinstance(spec, dict)
+        else {}
+    )
+    supported = isinstance(operation, dict) and operation.get(ADDITIVE_KEYS_MARKER) is True
+    _ADDITIVE_KEYS_CAPABILITY[base_url] = supported
+    return supported
+
+
+def record_key_limit(service_url: str) -> None:
+    """Remember that the server refused this machine a key: the agent is full."""
+    _write_json_file(
+        _KEY_LIMIT_MARKER,
+        {
+            "base_url": _normalize_service_url(service_url),
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        },
+    )
+
+
+def clear_key_limit() -> None:
+    try:
+        _KEY_LIMIT_MARKER.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def key_limit_message() -> str:
+    """The user-facing warning while this machine runs on the personal key
+    because the plugin's agent is full; "" when it is not."""
+    marker = _load_json_file(_KEY_LIMIT_MARKER)
+    if not marker:
+        return ""
+    base_url = str(marker.get("base_url") or "") or "the Cognee server"
+    return (
+        f"Cognee: this machine is using your personal API key, not its own "
+        f"{PLUGIN_LABEL} key. {base_url} refused a new key because your "
+        f"{PLUGIN_LABEL} agent already holds the maximum number (one per machine, "
+        "all in use). Memory still works, but what this machine stores is attributed "
+        f"to you rather than to {PLUGIN_LABEL}. To give it its own key, revoke an old "
+        f"machine's key: {KEYS_COMMAND_HINT} lists them (most recently used first) and "
+        "revokes the one you choose. Then start a new session."
+    )
 
 
 def provision_plugin_agent_via_http(
@@ -5142,51 +4966,45 @@ def provision_plugin_agent_via_http(
     service_url: str = "",
     timeout: float = 20.0,
 ) -> tuple[str, dict]:
-    """Create this plugin's identity without rotating an existing key.
+    """Add a key for this plugin's agent, as the user principal.
 
-    Authenticate as the user principal and require the server's advertised
-    create_only contract before POSTing. OpenAPI is a capability declaration;
-    its enforcement is covered by the SDK's provisioning regression tests.
-    Unsupported/failed provisioning must fail closed in the caller.
+    Only against a server that advertises ``ADDITIVE_KEYS_MARKER``: there every
+    provision adds one key and revokes none, so each machine holds its own key
+    and provisioning is always safe. On any other server provisioning revokes
+    every other machine's key, so it is not attempted (``unsupported``).
+
+    Verdicts: ``provisioned`` (body: ``api_key``, ``agent_id``, ``key_id``,
+    ``created``), ``limit`` (the agent is full of keys in use — 409),
+    ``unsupported`` (no plugin routes, or a server that rotates keys) and
+    ``failed``. Anything but ``provisioned`` must fail closed in the caller.
     """
     if not str(principal_key or "").strip():
         return "failed", {}
+    base_url = service_url or _local_api_url()
+    if not additive_plugin_keys_supported(
+        principal_key=principal_key, service_url=base_url, timeout=timeout
+    ):
+        hook_log("plugin_provision_skipped", {"reason": "no_additive_keys"})
+        return "unsupported", {}
     try:
-        # Older servers ignore unknown query parameters and rotate keys. Verify
-        # the create-only contract BEFORE sending any provisioning request.
-        spec = _json_http_request(
-            "/openapi.json",
-            method="GET",
-            api_key=principal_key,
-            base_url=service_url or _local_api_url(),
-            timeout=timeout,
-        )
-        operation = (
-            spec.get("paths", {})
-            .get("/api/v1/integrations/plugins/{plugin_key}/provision", {})
-            .get("post", {})
-        )
-        if not any(
-            p.get("name") == "create_only" and p.get("in") == "query"
-            for p in operation.get("parameters", [])
-        ):
-            return "unsupported", {}
         result = _json_http_request(
-            f"/api/v1/integrations/plugins/{PLUGIN_KEY}/provision?create_only=true",
+            f"/api/v1/integrations/plugins/{PLUGIN_KEY}/provision",
             {},
             method="POST",
             timeout=timeout,
             api_key=principal_key,
-            base_url=service_url or _local_api_url(),
+            base_url=base_url,
         )
         reason = "not_an_object"
         if isinstance(result, dict):
             body = {
                 "api_key": str(result.get("api_key") or result.get("apiKey") or "").strip(),
                 "agent_id": str(result.get("agent_id") or result.get("agentId") or ""),
+                "key_id": str(result.get("key_id") or result.get("keyId") or ""),
+                # False when an existing agent got one more key.
                 "created": bool(result.get("created")),
             }
-            if not (body["api_key"] and body["created"]):
+            if not body["api_key"]:
                 reason = "incomplete"
             elif not body["agent_id"]:
                 # Shared memory wires the agent by id; without one the launch
@@ -5208,10 +5026,13 @@ def provision_plugin_agent_via_http(
         )
         return "failed", {}
     except urllib.error.HTTPError as exc:
-        # 404/405: the server predates plugin provisioning (or the route set
-        # differs) — a capability verdict, not a fault.
         if exc.code in (404, 405):
             return "unsupported", {}
+        if exc.code == 409:
+            # The agent holds the maximum number of keys and too few are stale
+            # to prune; an old machine's key must be revoked.
+            hook_log("plugin_provision_skipped", {"reason": "key_limit"})
+            return "limit", {}
         hook_log("plugin_provision_failed", {"status": exc.code, "error": str(exc)[:200]})
         return "failed", {}
     except Exception as exc:
@@ -5249,13 +5070,17 @@ def register_agent_via_http(
             payload["dataset_ids"] = ids
     if dataset_ids:
         # The canonical dataset under shared memory — bound by UUID so the
-        # connection registry points at the dataset actually written to.
+        # connection registry points at the dataset actually written to. Its
+        # name is dropped: the server resolves names only among datasets the
+        # CALLER owns (cognee >= 1.6.3), and the canonical dataset belongs to
+        # the parent, so registering the agent by name answers 403.
         payload["dataset_ids"] = list(
             dict.fromkeys(
                 [*payload.get("dataset_ids", [])]
                 + [str(x).strip() for x in dataset_ids if str(x).strip()]
             )
         )
+        payload.pop("dataset_names", None)
 
     try:
         result = _json_http_request(
@@ -5271,10 +5096,40 @@ def register_agent_via_http(
             # route is a capability verdict, not a failed session.
             hook_log("agent_lifecycle_unsupported", {"operation": "register", "status": status})
             return False, {"lifecycle_supported": False}
-        hook_log("agent_register_failed", {"error": str(exc)[:200], "status": status})
+        # A 403 that names a dataset refuses the DATASET (a name the server cannot
+        # find among the caller's own, or an id the caller cannot read), not the
+        # key: it must not read as a refused identity or an auth failure.
+        dataset_refused = status == 403 and _refuses_a_dataset(exc)
+        hook_log(
+            "agent_register_failed",
+            {"error": str(exc)[:200], "status": status, "dataset_refused": dataset_refused},
+        )
         # status_code lets SessionStart raise a classified HTTPError; auth_failed
         # lets it block a revoked plugin-agent key instead of failing outright.
-        return False, {"status_code": status, "auth_failed": status in (401, 403)}
+        return False, {
+            "status_code": status,
+            "auth_failed": status in (401, 403) and not dataset_refused,
+            "dataset_refused": dataset_refused,
+        }
+
+
+def _refuses_a_dataset(exc: Exception) -> bool:
+    """True when a register 403's body names a dataset the caller cannot use.
+
+    The server answers ``Dataset '<name>' not accessible.`` (cognee >= 1.6.3)
+    both for a dataset the caller may not read and for a name that does not
+    exist among the caller's own datasets yet.
+    """
+    try:
+        body = exc.read().decode("utf-8", "replace")  # type: ignore[attr-defined]
+    except Exception:
+        return False
+    try:
+        detail = json.loads(body).get("detail")
+    except Exception:
+        detail = body
+    text = str(detail or "")
+    return text.startswith("Dataset ") and "not accessible" in text
 
 
 def unregister_agent_via_http(
@@ -5313,21 +5168,30 @@ def recall_via_http(
     code_query: dict | None = None,
     timeout: float = 10.0,
     evidence_mode: str | None = None,
+    auto_route: bool = False,
+    include_references: bool = False,
 ) -> list:
     payload = {
         "query": query,
-        "session_id": session_id,
         "top_k": top_k,
         "scope": scope,
         "only_context": only_context,
     }
+    # The server takes an empty session id as a session and rejects it: omit the key.
+    if session_id:
+        payload["session_id"] = session_id
     if evidence_mode:
         payload["evidence_mode"] = evidence_mode
+    # Sources appended to a completion's answer; sent only when asked for, so
+    # every other request stays byte-identical.
+    if include_references:
+        payload["include_references"] = True
     # Deterministic code-graph lane (cognee >= 1.5.3). Only meaningful when
     # the scope includes "code": the server rejects code_query without it.
     if code_query:
         payload["code_query"] = code_query
-    # Always scope to the plugin's dataset. Without it the server resolves EVERY
+    # Scope to the plugin's dataset unless auto recall routes a graph-only read
+    # (below). Without a dataset the server resolves EVERY
     # readable dataset and then reconciles against the session's binding, so the
     # graph scope depends on that binding existing: an unbound session with more
     # than one readable dataset is rejected as ambiguous rather than searched.
@@ -5352,9 +5216,26 @@ def recall_via_http(
     #      by name.
     fields, federated = recall_fields(write_dataset, scope)
     ids = [str(x).strip() for x in (dataset_ids or []) if str(x).strip()]
+    # Auto recall (``auto_route``, see auto_recall_active): a graph-only read
+    # with no session names no dataset, and the server routes it — shared
+    # memory's ids included, since the server can only route a request that
+    # names none. A federated read set, the code lane and a project-routed
+    # session keep their explicit scope.
+    routed = (
+        auto_route
+        and scope == ["graph"]
+        and not session_id
+        and not code_query
+        and not federated
+        and write_dataset == dataset
+        and not target.get("node_set")
+    )
     if federated:
         payload.update(fields)
         payload.pop("session_id", None)
+    elif routed:
+        # Kept so neither shared-memory ids nor the dataset are sent: the server routes it.
+        pass
     elif ids and write_dataset == dataset:
         # Shared-memory ids describe the primary dataset; a companion-routed
         # session is addressed by its routed name instead.
@@ -5413,7 +5294,7 @@ def _backend_reachable(base_url: str, timeout: float | None = None) -> bool:
     if timeout is None:
         timeout = positive_float_env("COGNEE_REACHABLE_TIMEOUT", REACHABLE_TIMEOUT_DEFAULT_SECONDS)
     try:
-        with urllib.request.urlopen(
+        with guarded_urlopen(
             f"{base_url.rstrip('/')}/health", timeout=timeout, context=_https_context()
         ) as resp:
             return 200 <= resp.status < 500
@@ -5605,7 +5486,7 @@ def drain_warmup_entries(
     ``deduped``). If the detail read fails, everything replays as before: a
     rare duplicate beats a lost turn.
     """
-    from _capture_policy import CapturePatternError, allow_tool, capture_enabled, redact
+    from _capture_policy import CapturePatternError, allow_tool, capture_enabled, sanitize
 
     if not capture_enabled():
         return 0, 0
@@ -5618,6 +5499,10 @@ def drain_warmup_entries(
     snapshot = list(state.get("pending_entries") or [])
     if not snapshot:
         return 0, 0
+    from _api_key_guard import is_rejected
+
+    if is_rejected(_local_api_url(), _api_key()):
+        return 0, len(snapshot)
     fail_count = int(state.get("drain_fail_count") or 0)
     if fail_count > 0:
         wait = min(
@@ -5689,7 +5574,7 @@ def drain_warmup_entries(
                 ):
                     deduped += 1
                     continue
-                send_entry = redact(send_entry)
+                send_entry = sanitize(send_entry)
                 remember_entry_via_http(
                     dataset,
                     session_id,
@@ -5698,7 +5583,9 @@ def drain_warmup_entries(
                 )
                 drained += 1
             except urllib.error.HTTPError as exc:
-                http_failure = True
+                from _api_key_guard import is_rejection
+
+                http_failure = not is_rejection(exc)
                 if exc.code == 402:
                     record_payment_required("save")
                 hook_log(
@@ -5854,8 +5741,14 @@ def ensure_dataset_via_http(dataset: str) -> None:
         return
     if not dataset:
         return
+    # Under shared memory the name has a canonical, parent-owned dataset that
+    # SessionStart already created and granted. The POST resolves a name only
+    # among the CALLER's datasets, so the agent posting it would fork an empty
+    # agent-owned copy of the same name: skip it, the improve goes by the id.
+    if dataset_id_for(dataset):
+        return
     try:
-        _json_http_request("/api/v1/datasets", {"name": dataset}, timeout=15.0)
+        _json_http_request(datasets_path(), {"name": dataset}, timeout=15.0)
         hook_log("dataset_ensured", {"dataset": dataset})
         return
     except urllib.error.HTTPError as exc:
@@ -5865,7 +5758,7 @@ def ensure_dataset_via_http(dataset: str) -> None:
         if exc.code in (301, 302, 307, 308):
             base_url = _local_api_url().rstrip("/")
             target = urllib.parse.urljoin(
-                f"{base_url}/api/v1/datasets", str(exc.headers.get("Location") or "")
+                base_url + datasets_path(base_url), str(exc.headers.get("Location") or "")
             )
             if urllib.parse.urlparse(target).netloc == urllib.parse.urlparse(base_url).netloc:
                 headers = {"Content-Type": "application/json"}
@@ -5879,9 +5772,7 @@ def ensure_dataset_via_http(dataset: str) -> None:
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(
-                        req, timeout=15.0, context=_https_context()
-                    ) as resp:
+                    with guarded_urlopen(req, timeout=15.0, context=_https_context()) as resp:
                         resp.read()
                     hook_log("dataset_ensured", {"dataset": dataset, "via": "redirect"})
                     return
@@ -6013,182 +5904,61 @@ def run_session_improve_detailed(dataset: str, session_id: str, *, trigger: str 
     return {"ok": ok and not remaining, "reason": reason, "error": error}
 
 
-# ---------------------------------------------------------------------------
-# State sweep — the per-session files nothing else ever deletes.
-# ---------------------------------------------------------------------------
-#
-# Every launch writes one file into several directories (a launch record, a
-# connection marker, an LLM-key verdict, last-recall counts, a bridge cache, a
-# pending-prompt buffer, maybe an improve lock). Nothing removed them, so a
-# machine in daily use accumulated ~1,200 of them in two months. Each is
-# useless once its session is over; the sweep runs at SessionStart and removes
-# the ones whose session is provably gone. The rules are deliberately lazy —
-# days, not minutes — because the only cost of a stale file is clutter, while
-# a premature delete can lose a final sync. Same ownership rule as everywhere
-# else in the state dir: this touches only THIS plugin's subdirectory, plus the
-# one shared marker this plugin itself writes.
-
-#: Status markers (conn-state, llm-state, recall) and the per-session bridge
-#: cache / pending-prompt buffer: gone after a week without a write. A live
-#: session rewrites its markers on every hook, so age alone is a safe signal.
-_SWEEP_SESSION_FILE_MAX_AGE_SECONDS = 7 * 24 * 3600
-#: Launch records: removed a week after their host pid is dead, or after 30
-#: days regardless (a record with no pid is treated as alive, so that is the
-#: only bound for those). The functional reader — the exit-watcher's final
-#: sync — needs the record for seconds after the host exits, but a human
-#: debugging a Friday crash on Monday needs it for days; a week matches the
-#: marker rule above so there is one number to remember. Costs nothing:
-#: `_live_launch_records` already ignores dead-pid records at read time.
-_SWEEP_LAUNCH_RECORD_DEAD_GRACE_SECONDS = 7 * 24 * 3600
-_SWEEP_LAUNCH_RECORD_MAX_AGE_SECONDS = 30 * 24 * 3600
-#: Logs the sweep rotates when over the cap. Most are also rotated by their own
-#: writer; this catches files that predate the cap and logs only ever written
-#: by a child process.
-_SWEEP_LOG_FILES = (
-    "cloud-worker.log",
-    "hook.log",
-    "bootstrap.log",
-    "watcher.log",
-    "exit-watcher.log",
-    "subprocess.log",
-    "recall-audit.log",
-    "activity.log",
+# Split out to keep this file under the plugin directory's 256 KiB per-file
+# limit; re-exported so every importer keeps using _plugin_common.<name>.
+from _credits import (  # noqa: E402,F401
+    _CREDITS_ENTRY_MAX_AGE_SECONDS,
+    _CREDITS_LOCK,
+    _CREDITS_LOCK_STALE_SECONDS,
+    _CREDITS_MARKER,
+    _CREDITS_URL_KEY_PREFIX,
+    _PLATFORM_API_URL_DEFAULT,
+    _credits_entry_for_url,
+    _credits_entry_last_seen,
+    _locate_credits_entry,
+    _placeholder_credits_key,
+    _platform_api_url,
+    _platform_host_for,
+    _release_credits_lock,
+    _select_tenant_budget,
+    _try_acquire_credits_lock,
+    _write_credits_marker,
+    clear_payment_required,
+    read_credits_marker,
+    record_payment_required,
+    refresh_credits,
 )
-#: Directories older plugin versions created here and nothing reads any more.
-#: improve-locks: the machine-wide per-session improve lock removed in 1.5.3.
-_SWEEP_LEGACY_DIRS = ("statusline", "improve-locks")
-#: Files likewise. recall-breaker.json: cognee-search.sh used to redirect the
-#: circuit breaker into this dir, splitting it from the one the hooks use.
-_SWEEP_LEGACY_FILES = ("recall-breaker.json",)
-
-
-def _sweep_remove(path: Path, counts: dict, key: str) -> None:
-    try:
-        path.unlink()
-        counts[key] = counts.get(key, 0) + 1
-    except FileNotFoundError:
-        pass  # a concurrent SessionStart swept it first
-    except OSError as exc:
-        counts.setdefault("errors", []).append(f"{path.name}: {str(exc)[:80]}")
-
-
-def _sweep_dir_by_age(directory: Path, max_age: float, now: float, counts: dict, key: str) -> None:
-    try:
-        entries = list(directory.glob("*.json"))
-    except OSError:
-        return
-    for path in entries:
-        try:
-            age = now - path.stat().st_mtime
-        except OSError:
-            continue
-        if age > max_age:
-            _sweep_remove(path, counts, key)
-
-
-def _sweep_pending_husks(counts: dict) -> None:
-    """Empty ``{}`` pending files left by older versions of ``pop_pending_prompt``.
-    Nothing is in flight for an empty buffer, so age is irrelevant; a live
-    session that needs the file again simply recreates it."""
-    try:
-        entries = list(_PENDING_DIR.glob("*.json"))
-    except OSError:
-        return
-    for path in entries:
-        try:
-            if path.stat().st_size <= 2 and not _load_json_file(path):
-                _sweep_remove(path, counts, "pending_husks")
-        except OSError:
-            continue
-
-
-def _sweep_launch_records(now: float, counts: dict) -> None:
-    try:
-        entries = list(_SESSIONS_MAP_DIR.glob("*.json"))
-    except OSError:
-        return
-    for path in entries:
-        try:
-            age = now - path.stat().st_mtime
-        except OSError:
-            continue
-        if age > _SWEEP_LAUNCH_RECORD_MAX_AGE_SECONDS:
-            _sweep_remove(path, counts, "launch_records")
-            continue
-        if age <= _SWEEP_LAUNCH_RECORD_DEAD_GRACE_SECONDS:
-            continue
-        rec = _load_json_file(path)
-        try:
-            pid = int((rec or {}).get("host_pid") or 0)
-        except (TypeError, ValueError):
-            pid = 0
-        if pid > 0 and not _proc.pid_alive(pid):
-            _sweep_remove(path, counts, "launch_records")
-
-
-def sweep_stale_state(now: Optional[float] = None) -> dict:
-    """Remove this plugin's dead per-session files and legacy leftovers.
-
-    Returns a count per category (only non-zero ones, plus ``errors`` when
-    something could not be removed). Never raises: a sweep that fails must
-    never cost a SessionStart. Logs one ``state_sweep`` event when it did
-    anything.
-    """
-    counts: dict = {}
-    now = datetime.now(timezone.utc).timestamp() if now is None else float(now)
-    try:
-        for directory, key in (
-            (_CONN_STATE_DIR, "conn_state"),
-            (_LLM_STATE_DIR, "llm_state"),
-            (_PLUGIN_DIR / "recall", "recall"),
-            (_BRIDGE_DIR, "bridge"),
-            (_PENDING_DIR, "pending"),
-            (_IMPROVE_STATE_DIR, "improve_state"),
-            (_PLUGIN_DIR / "spool" / "expired", "expired_cloud_work"),
-            (_PLUGIN_DIR / "improve-wanted" / "expired", "expired_cloud_work"),
-            # The live-activity marker each session's hooks write, and the
-            # band marker the Claude Code mod writes beside it: one file per
-            # session (every /clear and resume), rewritten only while it runs.
-            (_PHASE_DIR, "phase"),
-            (_PLUGIN_DIR / "band", "band"),
-        ):
-            _sweep_dir_by_age(directory, _SWEEP_SESSION_FILE_MAX_AGE_SECONDS, now, counts, key)
-        sessions = _PLUGIN_DIR / "sessions"
-        if sessions.is_dir():
-            for directory in sessions.iterdir():
-                if not directory.is_dir() or directory.is_symlink():
-                    continue
-                # One session directory must not stop the rest of the sweep
-                # (log rotation included): a temp file can vanish between
-                # iterdir() and stat(), and a directory may not be removable.
-                try:
-                    newest = max((p.stat().st_mtime for p in directory.iterdir()), default=0)
-                    if now - newest > _SWEEP_SESSION_FILE_MAX_AGE_SECONDS:
-                        shutil.rmtree(directory)
-                        counts["sessions"] = counts.get("sessions", 0) + 1
-                except OSError as exc:
-                    counts.setdefault("errors", []).append(
-                        f"sessions/{directory.name}: {str(exc)[:80]}"
-                    )
-        _sweep_pending_husks(counts)
-        _sweep_launch_records(now, counts)
-        for name in _SWEEP_LEGACY_FILES:
-            legacy_file = _PLUGIN_DIR / name
-            if legacy_file.is_file():
-                _sweep_remove(legacy_file, counts, "legacy_files")
-        for name in _SWEEP_LEGACY_DIRS:
-            legacy = _PLUGIN_DIR / name
-            if legacy.is_dir():
-                try:
-                    shutil.rmtree(legacy)
-                    counts["legacy_dirs"] = counts.get("legacy_dirs", 0) + 1
-                except OSError as exc:
-                    counts.setdefault("errors", []).append(f"{name}/: {str(exc)[:80]}")
-        for name in _SWEEP_LOG_FILES:
-            if _rotate_log_if_oversized(_PLUGIN_DIR / name):
-                counts["logs_rotated"] = counts.get("logs_rotated", 0) + 1
-    except Exception as exc:  # pragma: no cover - defensive
-        counts.setdefault("errors", []).append(str(exc)[:120])
-    if counts:
-        hook_log("state_sweep", counts)
-    return counts
+from _state_sweep import (  # noqa: E402,F401
+    _SWEEP_LAUNCH_RECORD_DEAD_GRACE_SECONDS,
+    _SWEEP_LAUNCH_RECORD_MAX_AGE_SECONDS,
+    _SWEEP_LEGACY_DIRS,
+    _SWEEP_LEGACY_FILES,
+    _SWEEP_LOG_FILES,
+    _SWEEP_SESSION_FILE_MAX_AGE_SECONDS,
+    _sweep_dir_by_age,
+    _sweep_launch_records,
+    _sweep_pending_husks,
+    _sweep_remove,
+    sweep_stale_state,
+)
+from _update_check import (  # noqa: E402,F401
+    _INSTALLED_PLUGINS_FILE,
+    _KNOWN_MARKETPLACES,
+    _UPDATE_CHECK_FILE,
+    _UPDATE_CHECK_INTERVAL_DEFAULT,
+    _UPDATE_DEFAULT_PLUGIN_ID,
+    _UPDATE_DEFAULT_REF,
+    _UPDATE_DEFAULT_REPO,
+    _UPDATE_PLUGIN_ENTRY,
+    _fetch_published_version,
+    _installed_plugin_version,
+    _parse_semver,
+    _recorded_install_version,
+    _semver_gt,
+    _update_check_enabled,
+    _update_source,
+    installed_plugin_id,
+    mark_update_notified,
+    maybe_check_for_update,
+    read_update_status,
+)

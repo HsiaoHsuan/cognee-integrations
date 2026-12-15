@@ -97,6 +97,33 @@ def test_load_sets_missing_and_respects_existing(env_file_env, monkeypatch):
     monkeypatch.delenv("COGNEE_TEST_FROM_FILE", raising=False)
 
 
+def test_plugin_options_beat_file_but_not_shell(env_file_env, suite, monkeypatch):
+    if suite.name != "claude-code":
+        pytest.skip("plugin options are claude-code only")
+    ef, fresh = env_file_env
+    fresh('COGNEE_BASE_URL="https://file"\nCOGNEE_API_KEY=file-key\n')
+    monkeypatch.delenv("COGNEE_BASE_URL", raising=False)
+    monkeypatch.setenv("COGNEE_API_KEY", "shell-key")
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_COGNEE_BASE_URL", "https://option")
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_COGNEE_API_KEY", "option-key")
+    ef.load_env_file()
+    assert os.environ["COGNEE_BASE_URL"] == "https://option"
+    assert os.environ["COGNEE_API_KEY"] == "shell-key"
+    monkeypatch.delenv("COGNEE_BASE_URL", raising=False)
+
+
+def test_empty_plugin_option_falls_through_to_file(env_file_env, suite, monkeypatch):
+    if suite.name != "claude-code":
+        pytest.skip("plugin options are claude-code only")
+    ef, fresh = env_file_env
+    fresh('COGNEE_BASE_URL="https://file"\n')
+    monkeypatch.delenv("COGNEE_BASE_URL", raising=False)
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_COGNEE_BASE_URL", "")
+    ef.load_env_file()
+    assert os.environ["COGNEE_BASE_URL"] == "https://file"
+    monkeypatch.delenv("COGNEE_BASE_URL", raising=False)
+
+
 def test_load_is_idempotent_per_process(env_file_env, monkeypatch):
     ef, fresh = env_file_env
     fresh("COGNEE_TEST_ONCE=first\n")
